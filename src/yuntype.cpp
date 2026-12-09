@@ -12,6 +12,7 @@
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/inputmethodentry.h>
+#include <fcitx/inputmethodmanager.h>
 #include <fcitx/inputpanel.h>
 
 namespace fcitx5_yuntype {
@@ -77,6 +78,13 @@ std::string defaultHistoryFilePath() {
 bool hasCommandModifier(fcitx::KeyStates states) {
     return states.testAny(fcitx::KeyStates{
         fcitx::KeyState::Ctrl, fcitx::KeyState::Alt, fcitx::KeyState::Super});
+}
+
+bool hasLocalPreedit(fcitx::InputContext *ic) {
+    const auto &panel = ic->inputPanel();
+    const auto candidates = panel.candidateList();
+    return !panel.clientPreedit().empty() || !panel.preedit().empty() ||
+           (candidates && !candidates->empty());
 }
 
 std::string defaultKeyFilePath() {
@@ -220,8 +228,19 @@ public:
     void clearHistory() { addon_->clearHistory(); }
     void reloadConfig() { addon_->reloadConfig(); }
     std::string version() { return FCITX5_YUNTYPE_VERSION; }
+    std::vector<fcitx::dbus::DBusStruct<std::string, std::string>> localInputMethods() {
+        auto &manager = addon_->instance_->inputMethodManager();
+        std::vector<fcitx::dbus::DBusStruct<std::string, std::string>> result;
+        for (const auto &item : manager.currentGroup().inputMethodList()) {
+            if (auto *entry = manager.entry(item.name()); entry && !entry->isKeyboard()) {
+                result.emplace_back(item.name(), entry->name());
+            }
+        }
+        return result;
+    }
 
 private:
+    FCITX_OBJECT_VTABLE_METHOD(localInputMethods, "LocalInputMethods", "", "a(ss)");
     FCITX_OBJECT_VTABLE_METHOD(clearHistory, "ClearHistory", "", "");
     FCITX_OBJECT_VTABLE_METHOD(reloadConfig, "ReloadConfig", "", "");
     FCITX_OBJECT_VTABLE_METHOD(version, "Version", "", "s");
@@ -251,6 +270,26 @@ YunTypeAddon::YunTypeAddon(fcitx::Instance *instance)
     } catch (...) {
     }
 
+    localCommitConnection_ = instance_->connect<fcitx::Instance::CommitFilter>(
+        [this](fcitx::InputContext *ic, std::string &text) {
+            auto *state = ic->propertyFor(&factory_);
+            if (!state->local_ || text.empty()) {
+                return;
+            }
+            state->local_->committed = true;
+            // Mouse selections can commit outside a key event. Let the engine finish
+            // updating its preedit before deciding whether the word is complete.
+            scheduleLocalCheck(ic, state);
+        });
+    watchers_.push_back(instance_->watchEvent(
+        fcitx::EventType::InputContextSwitchInputMethod, fcitx::EventWatcherPhase::Default,
+        [this](fcitx::Event &event) {
+            auto *ic = static_cast<fcitx::InputContextEvent &>(event).inputContext();
+            auto *state = ic->propertyFor(&factory_);
+            if (state->local_ && instance_->inputMethod(ic) != state->local_->targetIM) {
+                finishLocalInput(ic, state, true);
+            }
+        }));
     watchers_.push_back(instance_->watchEvent(
         fcitx::EventType::InputContextKeyEvent, fcitx::EventWatcherPhase::PreInputMethod,
         [this](fcitx::Event &event) {
@@ -272,6 +311,17 @@ YunTypeAddon::YunTypeAddon(fcitx::Instance *instance)
             onSurroundingUpdated(static_cast<fcitx::SurroundingTextUpdatedEvent &>(event));
         }));
     watchers_.push_back(instance_->watchEvent(
+        fcitx::EventType::InputContextFocusOut, fcitx::EventWatcherPhase::PreInputMethod,
+        [this](fcitx::Event &event) {
+            auto *ic = static_cast<fcitx::FocusOutEvent &>(event).inputContext();
+            auto *state = ic->propertyFor(&factory_);
+            // Such frontends commit their copy of client preedit on focus loss.
+            if (state->local_ && ic->capabilityFlags().test(fcitx::CapabilityFlag::ClientUnfocusCommit) &&
+                !ic->inputPanel().clientPreedit().toStringForCommit().empty()) {
+                state->local_->committed = true;
+            }
+        }));
+    watchers_.push_back(instance_->watchEvent(
         fcitx::EventType::InputContextFocusOut, fcitx::EventWatcherPhase::Default,
         [this](fcitx::Event &event) {
             onFocusOut(static_cast<fcitx::FocusOutEvent &>(event));
@@ -284,6 +334,7 @@ YunTypeAddon::YunTypeAddon(fcitx::Instance *instance)
 }
 
 YunTypeAddon::~YunTypeAddon() {
+    cancelLocalInputs();
     flushHistoryToDisk();
 }
 
@@ -303,6 +354,9 @@ void YunTypeAddon::setConfig(const fcitx::RawConfig &config) {
 }
 
 void YunTypeAddon::applyConfig() {
+    if (!*config_.enabled) {
+        cancelLocalInputs();
+    }
     LlmConfig llmCfg;
     llmCfg.baseUrl = *config_.baseUrl;
     llmCfg.model = *config_.model;
@@ -490,6 +544,19 @@ void YunTypeAddon::onPreKeyEvent(fcitx::KeyEvent &event) {
     auto *state = ic->propertyFor(&factory_);
     const fcitx::Key key = event.key();
 
+    if (state->local_) {
+        checkLocalInput(ic);
+    }
+    if (state->local_) {
+        if (!event.isRelease() && key.sym() == FcitxKey_Escape) {
+            finishLocalInput(ic, state, true);
+            event.filterAndAccept();
+        } else {
+            scheduleLocalCheck(ic, state);
+        }
+        return;
+    }
+
     // Check trigger hotkey (e.g. Alt+U)
     if (config_.triggerKey->sym() != FcitxKey_None &&
         key.check(*config_.triggerKey)) {
@@ -509,7 +576,25 @@ void YunTypeAddon::onPreKeyEvent(fcitx::KeyEvent &event) {
         }
         if (handleActiveKey(ic, state, event)) {
             event.filterAndAccept();
-            return;
+        }
+        return;
+    }
+    // Native engines commonly filter composition keys before PostInputMethod runs.
+    // PostInputMethod discards this tentative buffer for keys that reach the app.
+    if (!event.isRelease() && !hasCommandModifier(key.states())) {
+        const auto sym = key.sym();
+        if (!hasLocalPreedit(ic)) {
+            state->imePreeditAscii_.clear();
+        }
+        if (sym >= 0x20 && sym <= 0x7E) {
+            state->imePreeditAscii_.push_back(static_cast<char>(sym));
+            if (state->imePreeditAscii_.size() > kMaxAsciiTrackBytes) {
+                state->imePreeditAscii_.erase(0, 1);
+            }
+        } else if (sym == FcitxKey_BackSpace && !state->imePreeditAscii_.empty()) {
+            state->imePreeditAscii_.pop_back();
+        } else if (sym == FcitxKey_Escape) {
+            state->imePreeditAscii_.clear();
         }
     }
 }
@@ -523,7 +608,7 @@ void YunTypeAddon::onPostKeyEvent(fcitx::KeyEvent &event) {
         return;
     }
     auto *state = ic->propertyFor(&factory_);
-    if (state->hasActiveWork()) {
+    if (state->hasActiveWork() || state->local_) {
         return;
     }
 
@@ -535,20 +620,6 @@ void YunTypeAddon::onPostKeyEvent(fcitx::KeyEvent &event) {
         if (*config_.historyEnabled && state->shadowDraft_) {
             history_.touchShadow(state->shadowDraft_, fcitx::now(CLOCK_MONOTONIC),
                                  shadowTimeoutUsec());
-        }
-        if (!hasCommandModifier(key.states())) {
-            if (sym >= 0x20 && sym <= 0x7E) {
-                state->imePreeditAscii_.push_back(static_cast<char>(sym));
-                if (state->imePreeditAscii_.size() > kMaxAsciiTrackBytes) {
-                    state->imePreeditAscii_.erase(0, state->imePreeditAscii_.size() - kMaxAsciiTrackBytes);
-                }
-            } else if (sym == FcitxKey_BackSpace) {
-                if (!state->imePreeditAscii_.empty()) {
-                    state->imePreeditAscii_.pop_back();
-                }
-            } else if (sym == FcitxKey_Escape) {
-                state->imePreeditAscii_.clear();
-            }
         }
         return;
     }
@@ -672,6 +743,9 @@ void YunTypeAddon::onFocusOut(fcitx::FocusOutEvent &event) {
         return;
     }
     auto *state = ic->propertyFor(&factory_);
+    if (state->local_) {
+        finishLocalInput(ic, state, true);
+    }
     state->appAscii_.clear();
     state->imePreeditAscii_.clear();
     state->shadowDraft_.reset();
@@ -700,6 +774,9 @@ void YunTypeAddon::onReset(fcitx::ResetEvent &event) {
         return;
     }
     auto *state = ic->propertyFor(&factory_);
+    if (state->local_) {
+        finishLocalInput(ic, state, true);
+    }
     state->appAscii_.clear();
     state->imePreeditAscii_.clear();
     state->shadowDraft_.reset();
@@ -716,6 +793,159 @@ void YunTypeAddon::onReset(fcitx::ResetEvent &event) {
         state->draftCursor_ = 0;
         state->draftActive_ = false;
         updatePreedit(ic, state);
+    }
+}
+
+bool YunTypeAddon::startLocalInput(fcitx::InputContext *ic, YunTypeState *state,
+                                   const std::string &query, PinyinSource source,
+                                   bool surroundingDelete) {
+    const auto &configured = *config_.shortInputMethod;
+    if (configured.empty() || !state->queue_.empty() || !ic->hasFocus()) {
+        return false;
+    }
+    std::string letters;
+    for (char ch : query) {
+        if (ch == ' ') {
+            continue;
+        }
+        if (ch < 'a' || ch > 'z') {
+            return false;
+        }
+        letters += ch;
+        if (letters.size() > static_cast<size_t>(*config_.localPinyinLength)) {
+            return false;
+        }
+    }
+    if (letters.empty()) {
+        return false;
+    }
+    auto &manager = instance_->inputMethodManager();
+    const auto &group = manager.currentGroup();
+    const auto &items = group.inputMethodList();
+    const std::string previous = instance_->inputMethod(ic);
+    const auto &wanted = configured == "@group" ? group.defaultInputMethod() : configured;
+    const auto candidateEngine = [&](const fcitx::InputMethodGroupItem &item) {
+        const auto *entry = manager.entry(item.name());
+        return entry && !entry->isKeyboard();
+    };
+    auto target = std::find_if(items.begin(), items.end(), [&](const auto &item) {
+        return item.name() == wanted && candidateEngine(item);
+    });
+    if (target == items.end() && configured == "@group") {
+        target = std::find_if(items.begin(), items.end(), candidateEngine);
+    }
+    if (target == items.end() || previous.empty()) {
+        return false;
+    }
+    const std::string name = target->name();
+    auto *engine = instance_->inputMethodEngine(name);
+    if (!engine) {
+        return false;
+    }
+    if (source == PinyinSource::Preedit && previous == name && letters == query && hasLocalPreedit(ic)) {
+        state->local_ = LocalComposition{query, previous, name, source};
+        return true;
+    }
+    if (source == PinyinSource::Preedit) {
+        // Discard the old composition before its engine can commit it on deactivation.
+        if (auto *old = instance_->inputMethodEngine(ic)) {
+            fcitx::InputContextEvent reset(ic, fcitx::EventType::InputContextReset);
+            old->reset(*instance_->inputMethodEntry(ic), reset);
+        }
+    }
+    instance_->setCurrentInputMethod(ic, name, true);
+    if (instance_->inputMethod(ic) != name) {
+        return false;
+    }
+    if (source == PinyinSource::BeforeCursor) {
+        erasePrecedingText(ic, query.size(), surroundingDelete);
+    } else if (source == PinyinSource::Draft) {
+        updatePreedit(ic, state);
+    }
+    state->local_ = LocalComposition{query, previous, name, source};
+    const auto *entry = instance_->inputMethodEntry(ic);
+    for (size_t i = 0; i < letters.size(); ++i) {
+        // Deliver only the letters to the active engine, never to the application.
+        fcitx::Key key(static_cast<fcitx::KeySym>(letters[i]));
+        fcitx::KeyEvent press(ic, key);
+        engine->keyEvent(*entry, press);
+        fcitx::KeyEvent release(ic, key, true);
+        engine->keyEvent(*entry, release);
+        if (!state->local_) {
+            return true;
+        }
+        if (!press.accepted()) {
+            // An engine in direct/ASCII mode may decline composition. Keep the input.
+            if (state->local_->committed) {
+                ic->commitString(letters.substr(i));
+            }
+            finishLocalInput(ic, state, true);
+            return true;
+        }
+    }
+    checkLocalInput(ic);
+    return true;
+}
+
+void YunTypeAddon::scheduleLocalCheck(fcitx::InputContext *ic, YunTypeState *state) {
+    if (!state->localCheck_) {
+        state->localCheck_ = instance_->eventLoop().addDeferEvent([this, ic](fcitx::EventSource *event) {
+            event->setEnabled(false);
+            checkLocalInput(ic);
+            return true;
+        });
+    }
+    state->localCheck_->setOneShot();
+}
+
+void YunTypeAddon::cancelLocalInputs() {
+    instance_->inputContextManager().foreach([this](fcitx::InputContext *ic) {
+        finishLocalInput(ic, ic->propertyFor(&factory_), true);
+        return true;
+    });
+}
+
+void YunTypeAddon::checkLocalInput(fcitx::InputContext *ic) {
+    auto *state = ic->propertyFor(&factory_);
+    if (!state->local_) {
+        return;
+    }
+    // Some engines offer predictions after committing the last composing syllable.
+    const auto &panel = ic->inputPanel();
+    if (state->local_->committed && panel.preedit().empty() && panel.clientPreedit().empty()) {
+        finishLocalInput(ic, state, false);
+    } else if (!hasLocalPreedit(ic)) {
+        finishLocalInput(ic, state, true);
+    }
+}
+
+void YunTypeAddon::finishLocalInput(fcitx::InputContext *ic, YunTypeState *state, bool cancel) {
+    if (!state->local_) {
+        return;
+    }
+    auto session = std::move(*state->local_);
+    state->local_.reset();
+    state->localCheck_.reset();
+    state->imePreeditAscii_.clear();
+    if (instance_->inputMethod(ic) == session.targetIM) {
+        if (cancel && ic->hasFocus()) {
+            if (auto *engine = instance_->inputMethodEngine(ic)) {
+                fcitx::InputContextEvent reset(ic, fcitx::EventType::InputContextReset);
+                engine->reset(*instance_->inputMethodEntry(ic), reset);
+            }
+        }
+        instance_->setCurrentInputMethod(ic, session.previousIM, true);
+    }
+    if (!cancel || session.committed || session.source == PinyinSource::Selection) {
+        return;
+    }
+    if (session.source == PinyinSource::Draft && ic->hasFocus()) {
+        state->draft_ = std::move(session.original);
+        state->draftCursor_ = state->draft_.size();
+        state->draftActive_ = true;
+        updatePreedit(ic, state);
+    } else {
+        ic->commitString(session.original);
     }
 }
 
@@ -737,7 +967,9 @@ bool YunTypeAddon::handleTriggerKey(fcitx::InputContext *ic, YunTypeState *state
             state->draft_.clear();
             state->draftCursor_ = 0;
             state->draftActive_ = false;
-            submitSentence(ic, state, std::move(query), false);
+            if (!startLocalInput(ic, state, query, PinyinSource::Draft)) {
+                submitSentence(ic, state, std::move(query), false);
+            }
         }
         return true;
     }
@@ -747,15 +979,21 @@ bool YunTypeAddon::handleTriggerKey(fcitx::InputContext *ic, YunTypeState *state
         if (auto selected = selectedSurroundingAscii(ic)) {
             state->appAscii_.clear();
             state->imePreeditAscii_.clear();
+            if (startLocalInput(ic, state, *selected, PinyinSource::Selection)) {
+                return true;
+            }
             submitSentence(ic, state, std::move(*selected), false);
             return true;
         }
 
         // 3. If user was typing pinyin in foreground Chinese IME's preedit (not yet committed)
-        if (hasAsciiAlpha(state->imePreeditAscii_)) {
+        if (hasLocalPreedit(ic) && hasAsciiAlpha(state->imePreeditAscii_)) {
             std::string query = std::move(state->imePreeditAscii_);
             state->imePreeditAscii_.clear();
             state->appAscii_.clear();
+            if (startLocalInput(ic, state, query, PinyinSource::Preedit)) {
+                return true;
+            }
             if (auto *engine = instance_->inputMethodEngine(ic)) {
                 if (const auto *entry = instance_->inputMethodEntry(ic)) {
                     fcitx::InputContextEvent resetEv(ic, fcitx::EventType::InputContextReset);
@@ -813,6 +1051,9 @@ bool YunTypeAddon::handleTriggerKey(fcitx::InputContext *ic, YunTypeState *state
                         fcitx::now(CLOCK_MONOTONIC), shadowTimeoutUsec())) {
                     onHistoryMutated();
                 }
+            }
+            if (startLocalInput(ic, state, suffix, PinyinSource::BeforeCursor, useSurroundingDelete)) {
+                return true;
             }
             erasePrecedingText(ic, charCount, useSurroundingDelete);
             submitSentence(ic, state, std::move(suffix), true);
@@ -1092,7 +1333,9 @@ bool YunTypeAddon::handleActiveKey(fcitx::InputContext *ic, YunTypeState *state,
             state->draft_.clear();
             state->draftCursor_ = 0;
             state->draftActive_ = false;
-            submitSentence(ic, state, std::move(query), false);
+            if (!startLocalInput(ic, state, query, PinyinSource::Draft)) {
+                submitSentence(ic, state, std::move(query), false);
+            }
         }
         return true;
     case FcitxKey_BackSpace:

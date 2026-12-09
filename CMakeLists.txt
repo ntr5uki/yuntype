@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(fcitx5-yuntype VERSION 0.1.20 LANGUAGES CXX)
+project(fcitx5-yuntype VERSION 0.1.21 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -162,5 +162,7 @@ else()
             Fcitx5::Utils
         )
         add_test(NAME test_yuntype COMMAND test_yuntype)
+        add_test(NAME test_local_input_method COMMAND test_yuntype --local-ime)
+        set_tests_properties(test_local_input_method PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()

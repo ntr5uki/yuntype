@@ -12,7 +12,7 @@ import urllib.request
 import uuid
 
 APP_ID = "org.fcitx.Fcitx5.YunType.Config"
-VERSION = "@VERSION@" if not "@VERSION@".startswith("@") else "0.1.20"
+VERSION = "@VERSION@" if not "@VERSION@".startswith("@") else "0.1.21"
 
 XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 XDG_DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
@@ -36,6 +36,8 @@ DEFAULTS = {
     "HistoryCount": "3",
     "PersistIdleSeconds": "30",
     "PersistMaxSeconds": "300",
+    "ShortInputMethod": "@group",
+    "LocalPinyinLength": "8",
     "ShortCandidateThreshold": "50",
     "CandidatePageSize": "5",
     "SentencePrompt": "",
@@ -49,6 +51,7 @@ RANGES = {
     "HistoryCount": (1, 300),
     "PersistIdleSeconds": (1, 3600),
     "PersistMaxSeconds": (1, 86400),
+    "LocalPinyinLength": (1, 50),
     "ShortCandidateThreshold": (0, 200),
     "CandidatePageSize": (2, 10),
 }
@@ -81,6 +84,7 @@ TRIGGER_KEYS = [
     ("Ctrl + Shift + U", "Control+Shift+U"),
     ("Alt + S", "Alt+S"),
     ("Ctrl + Shift + S", "Control+Shift+S"),
+    ("Alt + Space", "Alt+space"),
 ]
 
 PROVIDERS = [
@@ -656,22 +660,27 @@ def run_self_test():
         vals, extra = read_config(cfg_path)
         assert vals == DEFAULTS and extra == []
 
-        vals["TriggerKey"] = "Control+U"
+        assert ("Alt + Space", "Alt+space") in TRIGGER_KEYS
+        vals["TriggerKey"] = "Alt+space"
         vals["HistoryEnabled"] = "True"
         vals["HistoryCount"] = "15"
         vals["PersistIdleSeconds"] = "45"
         vals["PersistMaxSeconds"] = "600"
+        vals["ShortInputMethod"] = "pinyin"
+        vals["LocalPinyinLength"] = "12"
         vals["ShortCandidateThreshold"] = "8"
         vals["CandidatePageSize"] = "7"
         vals["SentencePrompt"] = "第一行\n第二行 \"引号\""
         write_config(vals, ["# comment\n"], cfg_path)
 
         loaded, loaded_extra = read_config(cfg_path)
-        assert loaded["TriggerKey"] == "Control+U"
+        assert loaded["TriggerKey"] == "Alt+space"
         assert loaded["HistoryEnabled"] == "True"
         assert loaded["HistoryCount"] == "15"
         assert loaded["PersistIdleSeconds"] == "45"
         assert loaded["PersistMaxSeconds"] == "600"
+        assert loaded["ShortInputMethod"] == "pinyin"
+        assert loaded["LocalPinyinLength"] == "12"
         assert loaded["ShortCandidateThreshold"] == "8"
         assert loaded["CandidatePageSize"] == "7"
         assert loaded["SentencePrompt"] == "第一行\n第二行 \"引号\""
@@ -965,6 +974,29 @@ class SettingsWindow(Adw.ApplicationWindow):
         row.add_suffix(btn)
         return row
 
+    def make_local_input_method_row(self):
+        choices = [("@group", "当前组默认输入法"), ("", "云端转换")]
+        subtitle = "本地输入法负责候选、翻页和选词，上屏后自动返回"
+        if self.bus:
+            try:
+                reply = self.bus.call_sync(
+                    *ADDON_BUS, "LocalInputMethods", None, GLib.VariantType("(a(ss))"),
+                    Gio.DBusCallFlags.NO_AUTO_START, 1000, None,
+                )
+                choices.extend(reply.unpack()[0])
+            except GLib.Error:
+                subtitle = "当前无法读取输入法组，请确认 Fcitx 5 已加载新版云打"
+        current = self.values["ShortInputMethod"]
+        ids = [key for key, _ in choices]
+        if current not in ids:
+            choices.append((current, f"已保存（{current}）"))
+            ids.append(current)
+        row = Adw.ComboRow(title="短拼音交给", subtitle=subtitle,
+                           model=Gtk.StringList.new([label for _, label in choices]))
+        row.set_selected(ids.index(current))
+        row.connect("notify::selected", lambda r, _: self.set_value("ShortInputMethod", ids[r.get_selected()]))
+        return row
+
     def build_sentence_page(self):
         page = Adw.PreferencesPage()
 
@@ -1064,8 +1096,15 @@ class SettingsWindow(Adw.ApplicationWindow):
         conv_group.add(self.prompt_row)
         page.add(conv_group)
 
+        local_group = Adw.PreferencesGroup(title="本地短拼音")
+        local_group.add(self.make_local_input_method_row())
+        local_group.add(self.make_spin(
+            "LocalPinyinLength", "字母数上限", "只计算小写字母。交给本地输入法时去掉所有空格，Esc 还原原文。", 1, 50
+        ))
+        page.add(local_group)
+
         cand_group = Adw.PreferencesGroup(
-            title="短输入候选",
+            title="云端短输入候选",
             description="使用 Fcitx 5 原生候选框皮肤显示；支持数字键选词、空格/回车确认、- / = 或 PageUp / PageDown 或方向键翻页，末页再按 = 或随时按 + 自动续加载下一页候选，直接续打自动上屏高亮项。",
         )
         cand_group.add(

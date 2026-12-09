@@ -44,6 +44,10 @@ FCITX_CONFIGURATION(
         this, "PersistIdleSeconds", "历史闲置落盘冷却（秒）", 30, fcitx::IntConstrain(1, 3600)};
     fcitx::Option<int, fcitx::IntConstrain> persistMaxSeconds{
         this, "PersistMaxSeconds", "历史最大强制落盘时长（秒）", 300, fcitx::IntConstrain(1, 86400)};
+    fcitx::Option<int, fcitx::IntConstrain> localPinyinLength{
+        this, "LocalPinyinLength", "本地短拼音字母数上限", 8, fcitx::IntConstrain(1, 50)};
+    fcitx::Option<std::string> shortInputMethod{
+        this, "ShortInputMethod", "短拼音交给", "@group"};
     fcitx::Option<int, fcitx::IntConstrain> shortCandidateThreshold{
         this, "ShortCandidateThreshold", "短输入候选拼音长度阈值", 50, fcitx::IntConstrain(0, 200)};
     fcitx::Option<int, fcitx::IntConstrain> candidatePageSize{
@@ -89,6 +93,14 @@ struct PendingCandidates {
 // Stops after unmatched shell/command delimiters like ", ', `, (, [, {, =, |, >, <, $.
 std::string extractReplaceablePinyinSuffix(std::string_view buffer);
 
+enum class PinyinSource { BeforeCursor, Selection, Preedit, Draft };
+
+struct LocalComposition {
+    std::string original, previousIM, targetIM;
+    PinyinSource source;
+    bool committed = false;
+};
+
 class YunTypeState : public fcitx::InputContextProperty {
 public:
     std::string appAscii_;
@@ -98,6 +110,8 @@ public:
     std::size_t draftCursor_ = 0;
     std::deque<SubmittedSentence> queue_;
     std::optional<PendingCandidates> pendingCandidates_;
+    std::optional<LocalComposition> local_;
+    std::unique_ptr<fcitx::EventSource> localCheck_;
     std::optional<SentenceHistory::Draft> historyDraft_;
     std::optional<SentenceHistory::ShadowDraft> shadowDraft_;
     std::uint64_t historyRevision_ = 0;
@@ -132,6 +146,12 @@ private:
     bool handleTriggerKey(fcitx::InputContext *ic, YunTypeState *state, fcitx::KeyEvent &event);
     bool handleCandidateKey(fcitx::InputContext *ic, YunTypeState *state, fcitx::KeyEvent &event);
     bool handleActiveKey(fcitx::InputContext *ic, YunTypeState *state, fcitx::KeyEvent &event);
+    bool startLocalInput(fcitx::InputContext *ic, YunTypeState *state, const std::string &query,
+                         PinyinSource source, bool surroundingDelete = false);
+    void finishLocalInput(fcitx::InputContext *ic, YunTypeState *state, bool cancel);
+    void scheduleLocalCheck(fcitx::InputContext *ic, YunTypeState *state);
+    void cancelLocalInputs();
+    void checkLocalInput(fcitx::InputContext *ic);
     void startLoadMoreCandidates(fcitx::InputContext *ic, YunTypeState *state);
     void commitHighlightedCandidate(fcitx::InputContext *ic, YunTypeState *state);
     void commitSentenceResult(fcitx::InputContext *ic, YunTypeState *state,
@@ -171,6 +191,7 @@ private:
     std::uint64_t historyClearedAt_ = 0;
     std::uint64_t historyCompactedAt_ = 0;
     std::uint64_t notesSentThrough_ = 0;
+    fcitx::ScopedConnection localCommitConnection_;
     bool internalCommit_ = false;
 
     fcitx::TrackableObjectReference<fcitx::InputContext> activeIc_;

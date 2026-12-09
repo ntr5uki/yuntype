@@ -18,6 +18,9 @@
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputcontextmanager.h>
+#include <fcitx/inputmethodengine.h>
+#include <fcitx/inputmethodentry.h>
+#include <fcitx/inputmethodmanager.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 
@@ -1241,6 +1244,21 @@ srv.serve_forever()
             } else if (stage == 19 && ic->commits.size() >= 1) {
                 CHECK(ic->commits.back() == "你好");
                 CHECK(!ic->inputPanel().candidateList() || ic->inputPanel().candidateList()->empty());
+
+                // Case 15: TriggerKey=Alt+space works end-to-end (Fcitx5 uses lowercase "space")
+                ic->commits.clear();
+                ic->terminalBuffer.clear();
+                {
+                    std::ofstream cfgOut(tmp / "config" / "fcitx5" / "conf" / "yuntype.conf");
+                    cfgOut << "TriggerKey=Alt+space\nHistoryEnabled=False\nShortCandidateThreshold=50\n";
+                }
+                addon->reloadConfig();
+                CHECK(!ic->sendKey(fcitx::Key("Alt+U")));
+                ic->typeAsciiToTerminal("nihao_single");
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
+                stage = 20;
+            } else if (stage == 20 && ic->commits.size() >= 1) {
+                CHECK(ic->commits.back() == "你好");
                 addon->clearHistory();
                 CHECK(!fs::exists(historyFile));
 
@@ -1263,9 +1281,153 @@ srv.serve_forever()
     fs::remove_all(tmp);
 }
 
+// Exercise the real Fcitx pinyin engine when fcitx5-chinese-addons is installed.
+int testLocalInputMethod() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / ("yuntype-local-" + std::to_string(::getpid()));
+    fs::create_directories(tmp / "config/fcitx5/conf");
+    ::setenv("XDG_CONFIG_HOME", (tmp / "config").c_str(), 1);
+    ::setenv("XDG_DATA_HOME", (tmp / "data").c_str(), 1);
+    ::setenv("XDG_CACHE_HOME", (tmp / "cache").c_str(), 1);
+    ::setenv("DBUS_SESSION_BUS_ADDRESS", ("unix:path=" + (tmp / "unused-bus").string()).c_str(), 1);
+    ::setenv("FCITX5_YUNTYPE_URL", "http://127.0.0.1:1/v1", 1);
+    std::ofstream(tmp / "config/fcitx5/profile")
+        << "[Groups/0]\nName=Test\nDefault Layout=us\nDefaultIM=pinyin\n"
+           "[Groups/0/Items/0]\nName=keyboard-us\n[Groups/0/Items/1]\nName=pinyin\n"
+           "[Groups/0/Items/2]\nName=shuangpin\n[GroupOrder]\n0=Test\n";
+    int result = 0;
+    {
+        char name[] = "fcitx5", disable[] = "--disable=all";
+        char enable[] = "--enable=keyboard,pinyin,punctuation";
+        char *args[] = {name, disable, enable, nullptr};
+        // The keyboard addon is statically linked into the fcitx5 executable.
+        // Supply its pass-through US entry in this embedded instance.
+        struct TestKeyboard : fcitx::InputMethodEngine {
+            std::vector<fcitx::InputMethodEntry> listInputMethods() override {
+                std::vector<fcitx::InputMethodEntry> list;
+                list.emplace_back("keyboard-us", "US", "en", "keyboard");
+                return list;
+            }
+            void keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &) override {}
+        };
+        struct KeyboardFactory : fcitx::AddonFactory {
+            fcitx::AddonInstance *create(fcitx::AddonManager *) override { return new TestKeyboard; }
+        } keyboard;
+        fcitx::StaticAddonRegistry registry{{"keyboard", &keyboard}};
+        fcitx::Instance instance(3, args);
+        instance.addonManager().registerDefaultLoader(&registry);
+        auto run = instance.eventLoop().addDeferEvent([&](fcitx::EventSource *event) {
+            event->setEnabled(false);
+            if (!instance.inputMethodEngine("pinyin")) {
+                result = 77;
+                instance.exit();
+                return true;
+            }
+            YunTypeAddon addon(&instance);
+            for (bool gui : {false, true}) {
+                FakeInputContext ic(instance.inputContextManager(), gui);
+                ic.resetOnDeleteSurrounding = gui;
+                ic.focusIn();
+                instance.setCurrentInputMethod(&ic, "keyboard-us", true);
+                ic.typeAsciiToTerminal("wo  zai ");
+                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(instance.inputMethod(&ic) == "pinyin");
+                CHECK(ic.terminalBuffer.empty());
+                auto candidates = ic.inputPanel().candidateList();
+                CHECK(candidates && !candidates->empty());
+                CHECK(candidates->candidate(0).text().toString().find("我在") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == "wo  zai ");
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_space)));
+                CHECK(ic.terminalBuffer == "我在");
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                ic.typeAsciiToTerminal("a");
+                CHECK(ic.terminalBuffer == "我在a");
+                if (gui) {
+                    ic.terminalBuffer = "选wo zai 后";
+                    ic.setSelection(1, 8);
+                    CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                    CHECK(instance.inputMethod(&ic) == "pinyin");
+                    CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                    CHECK(ic.terminalBuffer == "选wo zai 后");
+                    CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                    auto list = ic.inputPanel().candidateList();
+                    CHECK(list && !list->empty());
+                    list->candidate(0).select(&ic);
+                    CHECK(ic.terminalBuffer == "选我在后");
+                    ic.typeAsciiToTerminal("b");  // immediate typing after mouse selection
+                    CHECK(ic.terminalBuffer == "选我在后b");
+                }
+                ic.terminalBuffer.clear();
+                ic.syncSurrounding();
+                ic.reset();
+                ic.typeAsciiToTerminal("zai ");
+                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(instance.inputMethod(&ic) == "pinyin");
+                ic.focusOut();
+                ic.focusIn();
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(!ic.terminalBuffer.empty());
+                ic.terminalBuffer.clear();
+                ic.syncSurrounding();
+                ic.reset();
+                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                ic.typeAsciiToTerminal("wo zai ");
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Return)));
+                CHECK(instance.inputMethod(&ic) == "pinyin");
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.preedit == "wo zai ");
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                ic.typeAsciiToTerminal("wo xiang zai shi yici");
+                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(ic.preedit.find("wo xiang zai shi yici") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == "wo xiang zai shi yici");
+                ic.focusOut();
+            }
+            FakeInputContext native(instance.inputContextManager(), false);
+            native.focusIn();
+            instance.setCurrentInputMethod(&native, "pinyin", true);
+            native.typeAsciiToTerminal("zai");
+            CHECK(native.terminalBuffer.empty());
+            CHECK(native.sendKey(fcitx::Key("Alt+U")));
+            CHECK(native.inputPanel().candidateList() && !native.inputPanel().candidateList()->empty());
+            CHECK(native.sendKey(fcitx::Key(FcitxKey_space)));
+            CHECK(!native.terminalBuffer.empty());
+            CHECK(instance.inputMethod(&native) == "pinyin");
+            native.focusOut();
+            fcitx::RawConfig config;
+            config["ShortInputMethod"] = "shuangpin";
+            config["LocalPinyinLength"] = "3";
+            addon.setConfig(config);
+            FakeInputContext custom(instance.inputContextManager(), false);
+            custom.focusIn();
+            instance.setCurrentInputMethod(&custom, "keyboard-us", true);
+            custom.typeAsciiToTerminal("n i ");
+            CHECK(custom.sendKey(fcitx::Key("Alt+U")));
+            CHECK(instance.inputMethod(&custom) == "shuangpin");
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_Escape)));
+            CHECK(custom.terminalBuffer == "n i ");
+            CHECK(instance.inputMethod(&custom) == "keyboard-us");
+            custom.focusOut();
+            instance.exit();
+            return true;
+        });
+        instance.exec();
+    }
+    fs::remove_all(tmp);
+    return result;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--local-ime") {
+        return testLocalInputMethod();
+    }
     testPinyinSuffixExtraction();
     testJsonAndSseHelpers();
     testRequestBuilding();

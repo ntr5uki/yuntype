@@ -28,6 +28,10 @@ int main() {
         CHECK(tAltS.modifiers == 1U && tAltS.vk == 'S');
         auto tCtrlShiftS = parseTriggerKey("Ctrl+Shift+S");
         CHECK(tCtrlShiftS.modifiers == (2U | 4U) && tCtrlShiftS.vk == 'S');
+        auto tAltSpace = parseTriggerKey("Alt+Space");
+        CHECK(tAltSpace.modifiers == 1U && tAltSpace.vk == 0x20);
+        auto tAltSpaceLower = parseTriggerKey("Alt+space");
+        CHECK(tAltSpaceLower.modifiers == 1U && tAltSpaceLower.vk == 0x20);
         auto t2 = parseTriggerKey("Ctrl+Shift+Space");
         CHECK(t2.modifiers == (2U | 4U) && t2.vk == 0x20);
         auto t3 = parseTriggerKey("F9");
