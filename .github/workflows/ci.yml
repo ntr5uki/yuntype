@@ -1,0 +1,57 @@
+name: Linux CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    name: Arch Linux
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git cmake dbus curl fcitx5 fcitx5-chinese-addons \
+            python python-gobject gtk4 libadwaita
+          useradd --create-home builder
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build, test and load the pacman package
+        run: |
+          version=$(<VERSION)
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME == "v$version" ]] || { echo "Tag does not match VERSION"; exit 1; }
+            release=1
+          else
+            # pacman will prefer the eventual -1 release over a CI build.
+            release=0.$GITHUB_RUN_NUMBER
+          fi
+          install -d -o builder dist
+          runuser -u builder -- env CI=true ./scripts/package-arch.sh "$version-$release" dist
+          runuser -u builder -- ./scripts/check-arch-package.sh "dist/fcitx5-yuntype-$version-$release-x86_64.pkg.tar.zst"
+
+      - name: Upload the package and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: yuntype-arch-x86_64
+          path: |
+            dist/*.pkg.tar.zst
+            dist/*.pkg.tar.zst.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

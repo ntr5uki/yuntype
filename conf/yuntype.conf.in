@@ -6,7 +6,7 @@ Comment[zh_CN]=后台常驻的大模型整句拼音转换与原地退格替换�
 Category=Module
 Library=libyuntype
 Type=SharedLibrary
-Version=@PROJECT_VERSION@
+Version=@VERSION@
 OnDemand=False
 Configurable=True
 
