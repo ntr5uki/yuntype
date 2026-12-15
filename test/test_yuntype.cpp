@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include <clipboard_public.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -315,11 +316,21 @@ public:
         preedit = inputPanel().clientPreedit().toString();
     }
 
-    bool sendKey(const fcitx::Key &k) {
-        fcitx::KeyEvent press(this, k, false);
-        bool accepted = keyEvent(press);
-        fcitx::KeyEvent release(this, k, true);
-        keyEvent(release);
+    bool sendEvent(const fcitx::Key &key, bool release) {
+        fcitx::KeyEvent event(this, key, release);
+        return keyEvent(event);
+    }
+
+    bool sendKey(const fcitx::Key &key) {
+        const bool alt = key.states().test(fcitx::KeyState::Alt);
+        if (alt) {
+            sendEvent(fcitx::Key(FcitxKey_Alt_L), false);
+        }
+        const bool accepted = sendEvent(key, false);
+        sendEvent(key, true);
+        if (alt) {
+            sendEvent(fcitx::Key(FcitxKey_Alt_L, fcitx::KeyState::Alt), true);
+        }
         return accepted;
     }
 
@@ -781,7 +792,11 @@ class H(BaseHTTPRequestHandler):
         if reply is None:
             try:
                 obj = json.loads(src)
-                if obj.get("pinyin") == "querending":
+                if obj.get("pinyin") == "qiming":
+                    expected = '“齐铭”\n' + '名' * 1994 + '齐'
+                    ok = obj.get("reference") == expected and "候选词生成引擎" not in msgs[0]["content"]
+                    reply = "齐铭" if ok else "引用失配"
+                elif obj.get("pinyin") == "querending":
                     # Verify loopback proxy still receives exact multi-turn prefix replay!
                     prefix_ok = (
                         len(msgs) == 4
@@ -809,6 +824,12 @@ class H(BaseHTTPRequestHandler):
                     reply = REPLIES.get(obj.get("pinyin", ""), "未知:" + src)
             except Exception:
                 reply = "未知:" + src
+        if src.startswith("{"):
+            payload = json.loads(src)
+            if payload.get("pinyin") == "liangduan":
+                reply = "两段" if payload.get("reference") == "甲段\n乙段" else "引用失配"
+        if src == "genjinyixia" and any('"reference"' in m["content"] and "齐铭" in m["content"] for m in msgs[1:-1]):
+            reply = "跟进一下"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -854,8 +875,11 @@ srv.serve_forever()
 
     char arg0[] = "fcitx5";
     char arg1[] = "--disable=all";
-    char *argv[] = {arg0, arg1, nullptr};
-    fcitx::Instance instance(2, argv);
+    char arg2[] = "--enable=clipboard";
+    char *argv[] = {arg0, arg1, arg2, nullptr};
+    optind = 0; // Earlier embedded instances have already parsed their command lines.
+    fcitx::Instance instance(3, argv);
+    instance.addonManager().registerDefaultLoader(nullptr);
 
     std::unique_ptr<YunTypeAddon> addon;
     std::unique_ptr<FakeInputContext> ic;
@@ -883,7 +907,13 @@ srv.serve_forever()
                 // Case 1: Type pinyin directly into terminal, then press Alt+u ONCE -> auto-backspaces and replaces!
                 ic->typeAsciiToTerminal("ni mingtian you shijian ma");
                 CHECK(ic->terminalBuffer == "ni mingtian you shijian ma");
-                CHECK(ic->sendKey(fcitx::Key(FcitxKey_u, fcitx::KeyState::Alt)));
+                const fcitx::Key chord(FcitxKey_space, fcitx::KeyState::Alt);
+                CHECK(ic->sendEvent(chord, false));
+                CHECK(ic->forwarded.size() == 26); // Conversion starts on press.
+                const fcitx::Key repeatedSpace(FcitxKey_space, {fcitx::KeyState::Alt, fcitx::KeyState::Repeat});
+                CHECK(ic->sendEvent(repeatedSpace, false));
+                CHECK(ic->sendEvent(chord, true));
+                CHECK(!ic->sendEvent(fcitx::Key(FcitxKey_Alt_R), true));
                 CHECK(ic->forwarded.size() == 26);
                 CHECK(ic->surroundingDeletes.empty());
                 CHECK(ic->terminalBuffer.empty());
@@ -898,7 +928,7 @@ srv.serve_forever()
                 ic->forwarded.clear();
                 ic->typeAsciiToTerminal("git commit -m \"xiufu zhengju shuru");
                 CHECK(ic->terminalBuffer == "git commit -m \"xiufu zhengju shuru");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 CHECK(ic->forwarded.size() == std::string("xiufu zhengju shuru").size());
                 CHECK(ic->terminalBuffer == "git commit -m \"");
                 stage = 2;
@@ -907,7 +937,7 @@ srv.serve_forever()
                 CHECK(ic->terminalBuffer == "git commit -m \"修复整句输入");
 
                 // Case 3: Press Alt+U first when nothing replaceable is at cursor -> enters draft mode, type & press Return
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 ic->typeAsciiToTerminal("women mingtian jian");
                 CHECK(ic->preedit == "women mingtian jian");
                 CHECK(ic->sendKey(fcitx::Key(FcitxKey_Return)));
@@ -925,7 +955,7 @@ srv.serve_forever()
                 guiIc->terminalBuffer = "刚才说的，ni mingtian you shijian ma";
                 guiIc->syncSurrounding();
                 guiIc->reset(); // simulates browser/Electron resetting IC before Alt+U
-                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+space")));
                 CHECK(guiIc->forwarded.empty());
                 CHECK(guiIc->surroundingDeletes.size() == 1);
                 CHECK(guiIc->surroundingDeletes.back() == std::make_pair(-26, 26u));
@@ -944,7 +974,7 @@ srv.serve_forever()
                 guiIc->typeAsciiToTerminal("ni mingtian you shijian m", true);
                 guiIc->typeAsciiToTerminal("a", false); // simulate async SurroundingText lag
                 CHECK(guiIc->terminalBuffer == "ni mingtian you shijian ma");
-                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+space")));
                 CHECK(guiIc->forwarded.empty());
                 CHECK(guiIc->surroundingDeletes.size() == 1);
                 CHECK(guiIc->surroundingDeletes.back() == std::make_pair(-26, 26u));
@@ -957,7 +987,7 @@ srv.serve_forever()
                 // Case 6: GUI app cursor right after Chinese text -> does NOT delete Chinese, enters draft mode
                 guiIc->surroundingDeletes.clear();
                 guiIc->forwarded.clear();
-                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+space")));
                 CHECK(guiIc->surroundingDeletes.empty());
                 CHECK(guiIc->forwarded.empty());
                 CHECK(guiIc->terminalBuffer == "你明天有时间吗？");
@@ -982,7 +1012,7 @@ srv.serve_forever()
                 guiIc->terminalBuffer = "wangxiaoming huilai";
                 guiIc->syncSurrounding();
                 guiIc->reset();
-                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+space")));
                 stage = 6;
             } else if (stage == 6 && guiIc->commits.size() >= 3) {
                 CHECK(guiIc->commits.back() == "王小明回来");
@@ -1007,7 +1037,7 @@ srv.serve_forever()
                 guiIc->terminalBuffer = "querending";
                 guiIc->syncSurrounding();
                 guiIc->reset();
-                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+space")));
                 stage = 8;
             } else if (stage == 8 && guiIc->commits.size() >= 5) {
                 CHECK(guiIc->commits.back() == "确认王晓明");
@@ -1020,7 +1050,7 @@ srv.serve_forever()
                 ic->commits.clear();
                 ic->terminalBuffer.clear();
                 ic->typeAsciiToTerminal("wangxiaoming huilai");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 9;
             } else if (stage == 9 && ic->commits.size() >= 1) {
                 CHECK(ic->commits.back() == "王小明回来");
@@ -1033,7 +1063,7 @@ srv.serve_forever()
                 // Press Return to end the line, then trigger next sentence to verify correction is sent!
                 CHECK(!ic->sendKey(fcitx::Key(FcitxKey_Return)));
                 ic->typeAsciiToTerminal("querending");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 10;
             } else if (stage == 10 && ic->commits.size() >= 3) {
                 CHECK(ic->commits.back() == "确认王晓明");
@@ -1043,7 +1073,7 @@ srv.serve_forever()
                 ic->commits.clear();
                 ic->terminalBuffer.clear();
                 ic->typeAsciiToTerminal("wangxiaoming huilai");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 11;
             } else if (stage == 11 && ic->commits.size() >= 1) {
                 CHECK(ic->commits.back() == "王小明回来");
@@ -1051,13 +1081,13 @@ srv.serve_forever()
                     CHECK(!ic->sendKey(fcitx::Key(FcitxKey_BackSpace)));
                 }
                 ic->typeAsciiToTerminal("xiaoming huilai");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 12;
             } else if (stage == 12 && ic->commits.size() >= 2) {
                 CHECK(ic->commits.back() == "晓明回来");
                 // Now type next sentence directly without Enter -> should NOT pollute correction!
                 ic->typeAsciiToTerminal("querending");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 13;
             } else if (stage == 13 && ic->commits.size() >= 3) {
                 CHECK(ic->commits.back() == "确认王晓明");
@@ -1076,7 +1106,7 @@ srv.serve_forever()
                 ic->commits.clear();
                 ic->terminalBuffer.clear();
                 ic->typeAsciiToTerminal("xiaoming");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 14;
             } else if (stage == 14 && ic->inputPanel().candidateList() &&
                        !ic->inputPanel().candidateList()->empty()) {
@@ -1172,7 +1202,7 @@ srv.serve_forever()
                 // Verify implicit correction 「小明」→「晓明」 is sent on the next request!
                 CHECK(!ic->sendKey(fcitx::Key(FcitxKey_Return)));
                 ic->typeAsciiToTerminal("querending_cand");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 15;
             } else if (stage == 15 && ic->commits.size() >= 2) {
                 CHECK(ic->commits.back() == "学到晓明");
@@ -1181,7 +1211,7 @@ srv.serve_forever()
                 ic->commits.clear();
                 ic->terminalBuffer.clear();
                 ic->typeAsciiToTerminal("xiaoming");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 16;
             } else if (stage == 16 && ic->inputPanel().candidateList() &&
                        !ic->inputPanel().candidateList()->empty()) {
@@ -1203,7 +1233,7 @@ srv.serve_forever()
                 ic->commits.clear();
                 ic->terminalBuffer.clear();
                 ic->typeAsciiToTerminal("xiaoming");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 17;
             } else if (stage == 17 && ic->inputPanel().candidateList() &&
                        !ic->inputPanel().candidateList()->empty()) {
@@ -1222,7 +1252,7 @@ srv.serve_forever()
                 }
                 addon->reloadConfig();
                 ic->typeAsciiToTerminal("xiaoming10");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 18;
             } else if (stage == 18 && ic->inputPanel().candidateList() &&
                        !ic->inputPanel().candidateList()->empty()) {
@@ -1239,29 +1269,87 @@ srv.serve_forever()
                 ic->commits.clear();
                 ic->terminalBuffer.clear();
                 ic->typeAsciiToTerminal("nihao_single");
-                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
                 stage = 19;
             } else if (stage == 19 && ic->commits.size() >= 1) {
                 CHECK(ic->commits.back() == "你好");
                 CHECK(!ic->inputPanel().candidateList() || ic->inputPanel().candidateList()->empty());
 
-                // Case 15: TriggerKey=Alt+space works end-to-end (Fcitx5 uses lowercase "space")
+                // Case 15: Custom TriggerKey=Alt+U works end-to-end (overrides default Alt+space)
                 ic->commits.clear();
                 ic->terminalBuffer.clear();
                 {
                     std::ofstream cfgOut(tmp / "config" / "fcitx5" / "conf" / "yuntype.conf");
-                    cfgOut << "TriggerKey=Alt+space\nHistoryEnabled=False\nShortCandidateThreshold=50\n";
+                    cfgOut << "TriggerKey=Alt+U\nHistoryEnabled=False\nShortCandidateThreshold=50\n";
                 }
                 addon->reloadConfig();
-                CHECK(!ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(!ic->sendKey(fcitx::Key("Alt+space")));
                 ic->typeAsciiToTerminal("nihao_single");
-                CHECK(ic->sendKey(fcitx::Key("Alt+space")));
+                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
                 stage = 20;
             } else if (stage == 20 && ic->commits.size() >= 1) {
                 CHECK(ic->commits.back() == "你好");
                 addon->clearHistory();
                 CHECK(!fs::exists(historyFile));
 
+                const fcitx::Key trigger("Alt+U");
+                auto *clipboard = instance.addonManager().addon("clipboard");
+                CHECK(clipboard);
+                clipboard->call<fcitx::IClipboard::setClipboard>("", "ordinary clipboard");
+                ic->terminalBuffer.clear();
+                const fcitx::Key readKey("Alt+r");
+                CHECK(ic->sendKey(readKey));
+                CHECK(ic->terminalBuffer.empty());
+                CHECK(ic->inputPanel().auxDown().toString().find("重新划选") != std::string::npos);
+                std::string selection = "“齐铭”\n";
+                for (int i = 0; i < 1994; ++i) {
+                    selection += "名";
+                }
+                clipboard->call<fcitx::IClipboard::setPrimary>("", selection + "齐末尾");
+                fcitx::RawConfig config;
+                config["HistoryEnabled"] = "True";
+                config["TriggerKey"] = "Alt+U";
+                addon->setConfig(config);
+                ic->focusOut();
+                guiIc->focusIn();
+                CHECK(guiIc->sendKey(readKey));
+                CHECK(guiIc->inputPanel().auxDown().toString().find("2000") != std::string::npos);
+                clipboard->call<fcitx::IClipboard::setPrimary>("", "新的选区");
+                guiIc->focusOut();
+                ic->focusIn();
+                ic->typeAsciiToTerminal("qiming");
+                CHECK(ic->sendKey(trigger));
+                stage = 21;
+            } else if (stage == 21 && ic->commits.size() >= 2) {
+                CHECK(ic->commits.back() == "齐铭");
+                fcitx::RawConfig config;
+                config["ShortCandidateThreshold"] = "0";
+                addon->setConfig(config);
+                ic->typeAsciiToTerminal("genjinyixia");
+                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                stage = 22;
+            } else if (stage == 22 && ic->commits.size() >= 3) {
+                CHECK(ic->commits.back() == "跟进一下");
+                auto *clipboard = instance.addonManager().addon("clipboard");
+                clipboard->call<fcitx::IClipboard::setPrimary>("", "先前的引用");
+                CHECK(ic->sendKey(fcitx::Key("Alt+r")));
+                addon->clearHistory();
+                ic->focusOut();
+                guiIc->focusIn();
+                guiIc->terminalBuffer = "甲段乙段";
+                guiIc->setSelection(0, 2);
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+r")));
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+r"))); // Same selection once.
+                guiIc->setSelection(2, 4);
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+r")));
+                CHECK(guiIc->terminalBuffer == "甲段乙段");
+                guiIc->focusOut();
+                ic->focusIn();
+                ic->typeAsciiToTerminal("liangduan");
+                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                stage = 23;
+            } else if (stage == 23 && ic->commits.size() >= 4) {
+                CHECK(ic->commits.back() == "两段");
                 guiIc.reset();
                 ic.reset();
                 addon.reset();
@@ -1298,7 +1386,7 @@ int testLocalInputMethod() {
     int result = 0;
     {
         char name[] = "fcitx5", disable[] = "--disable=all";
-        char enable[] = "--enable=keyboard,pinyin,punctuation";
+        char enable[] = "--enable=keyboard,pinyin,punctuation,clipboard";
         char *args[] = {name, disable, enable, nullptr};
         // The keyboard addon is statically linked into the fcitx5 executable.
         // Supply its pass-through US entry in this embedded instance.
@@ -1330,7 +1418,7 @@ int testLocalInputMethod() {
                 ic.focusIn();
                 instance.setCurrentInputMethod(&ic, "keyboard-us", true);
                 ic.typeAsciiToTerminal("wo  zai ");
-                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
                 CHECK(instance.inputMethod(&ic) == "pinyin");
                 CHECK(ic.terminalBuffer.empty());
                 auto candidates = ic.inputPanel().candidateList();
@@ -1339,7 +1427,7 @@ int testLocalInputMethod() {
                 CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
                 CHECK(ic.terminalBuffer == "wo  zai ");
                 CHECK(instance.inputMethod(&ic) == "keyboard-us");
-                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
                 CHECK(ic.sendKey(fcitx::Key(FcitxKey_space)));
                 CHECK(ic.terminalBuffer == "我在");
                 CHECK(instance.inputMethod(&ic) == "keyboard-us");
@@ -1348,11 +1436,11 @@ int testLocalInputMethod() {
                 if (gui) {
                     ic.terminalBuffer = "选wo zai 后";
                     ic.setSelection(1, 8);
-                    CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                    CHECK(ic.sendKey(fcitx::Key("Alt+space")));
                     CHECK(instance.inputMethod(&ic) == "pinyin");
                     CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
                     CHECK(ic.terminalBuffer == "选wo zai 后");
-                    CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                    CHECK(ic.sendKey(fcitx::Key("Alt+space")));
                     auto list = ic.inputPanel().candidateList();
                     CHECK(list && !list->empty());
                     list->candidate(0).select(&ic);
@@ -1364,7 +1452,7 @@ int testLocalInputMethod() {
                 ic.syncSurrounding();
                 ic.reset();
                 ic.typeAsciiToTerminal("zai ");
-                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
                 CHECK(instance.inputMethod(&ic) == "pinyin");
                 ic.focusOut();
                 ic.focusIn();
@@ -1373,7 +1461,7 @@ int testLocalInputMethod() {
                 ic.terminalBuffer.clear();
                 ic.syncSurrounding();
                 ic.reset();
-                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
                 ic.typeAsciiToTerminal("wo zai ");
                 CHECK(ic.sendKey(fcitx::Key(FcitxKey_Return)));
                 CHECK(instance.inputMethod(&ic) == "pinyin");
@@ -1381,7 +1469,7 @@ int testLocalInputMethod() {
                 CHECK(ic.preedit == "wo zai ");
                 CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
                 ic.typeAsciiToTerminal("wo xiang zai shi yici");
-                CHECK(ic.sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
                 CHECK(instance.inputMethod(&ic) == "keyboard-us");
                 CHECK(ic.preedit.find("wo xiang zai shi yici") != std::string::npos);
                 CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
@@ -1393,7 +1481,7 @@ int testLocalInputMethod() {
             instance.setCurrentInputMethod(&native, "pinyin", true);
             native.typeAsciiToTerminal("zai");
             CHECK(native.terminalBuffer.empty());
-            CHECK(native.sendKey(fcitx::Key("Alt+U")));
+            CHECK(native.sendKey(fcitx::Key("Alt+space")));
             CHECK(native.inputPanel().candidateList() && !native.inputPanel().candidateList()->empty());
             CHECK(native.sendKey(fcitx::Key(FcitxKey_space)));
             CHECK(!native.terminalBuffer.empty());
@@ -1407,11 +1495,27 @@ int testLocalInputMethod() {
             custom.focusIn();
             instance.setCurrentInputMethod(&custom, "keyboard-us", true);
             custom.typeAsciiToTerminal("n i ");
-            CHECK(custom.sendKey(fcitx::Key("Alt+U")));
+            CHECK(custom.sendKey(fcitx::Key("Alt+space")));
             CHECK(instance.inputMethod(&custom) == "shuangpin");
             CHECK(custom.sendKey(fcitx::Key(FcitxKey_Escape)));
             CHECK(custom.terminalBuffer == "n i ");
             CHECK(instance.inputMethod(&custom) == "keyboard-us");
+            auto *clipboard = instance.addonManager().addon("clipboard");
+            CHECK(clipboard);
+            clipboard->call<fcitx::IClipboard::setPrimary>("", "倪");
+            custom.focusOut();
+            custom.terminalBuffer.clear();
+            custom.focusIn();
+            CHECK(custom.sendKey(fcitx::Key("Alt+space")));
+            custom.typeAsciiToTerminal("ni");
+            CHECK(custom.preedit == "ni");
+            CHECK(custom.sendKey(fcitx::Key("Alt+r")));
+            CHECK(custom.preedit == "ni");
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_Return)));
+            CHECK(instance.inputMethod(&custom) == "keyboard-us");
+            CHECK(custom.preedit.find("ni…") != std::string::npos);
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_Escape)));
+            CHECK(custom.preedit == "ni");
             custom.focusOut();
             instance.exit();
             return true;

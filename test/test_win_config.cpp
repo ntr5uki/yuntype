@@ -16,8 +16,12 @@
 using namespace yuntype::win;
 
 int main() {
-    // 1. Trigger hotkey parser
+    // 1. Trigger hotkey parser & default
     {
+        AppConfig defCfg;
+        CHECK(defCfg.triggerKey == "Alt+Space");
+        auto tEmpty = parseTriggerKey("");
+        CHECK(tEmpty.modifiers == 1U && tEmpty.vk == 0x20);
         auto t1 = parseTriggerKey("Alt+U");
         CHECK(t1.modifiers == 1U && t1.vk == 'U');
         auto tCtrlU = parseTriggerKey("Ctrl+U");

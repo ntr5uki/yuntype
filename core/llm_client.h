@@ -44,9 +44,11 @@ struct SentenceContext {
     std::string corrections;
     std::uint64_t revision = 0;
     bool replayMode = false;
+    std::string reference;
 
     bool empty() const {
-        return !replayMode && turns.empty() && history.empty() && summary.empty() && corrections.empty();
+        return !replayMode && turns.empty() && history.empty() && summary.empty() &&
+               corrections.empty() && reference.empty();
     }
 };
 
@@ -74,10 +76,28 @@ std::string modelsEndpoint(std::string_view baseUrl);
 std::vector<std::string> parseModelIdsJson(std::string_view body);
 FetchModelsResult fetchAvailableModels(const LlmConfig &config);
 std::pair<std::string, std::string> parseTurnPair(std::string_view line);
+
+// History filtering and request serialization must agree on which pairs are replayed.
+template <typename Visit>
+void forEachReplayTurn(std::string_view turns, Visit visit) {
+    while (!turns.empty()) {
+        const auto end = turns.find('\n');
+        auto [user, assistant] = parseTurnPair(turns.substr(0, end));
+        if (!user.empty() && !assistant.empty()) {
+            visit(user, assistant);
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        turns.remove_prefix(end + 1);
+    }
+}
+
 std::string extractSseDelta(std::string_view line);
 std::string extractJsonError(std::string_view body);
 std::string stripThinkAndClean(std::string_view raw, bool finished);
-bool shouldRequestCandidates(const LlmConfig &config, std::string_view source);
+bool shouldRequestCandidates(const LlmConfig &config, std::string_view source,
+                             std::string_view reference = {});
 std::vector<std::string> parseCandidates(std::string_view cleaned, int maxCandidates = 20);
 std::string extraRequestFieldsFragment(const LlmConfig &config, bool skipMaxTokens = false);
 std::string buildSentenceRequestJson(const LlmConfig &config, std::string_view source,

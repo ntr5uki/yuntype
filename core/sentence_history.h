@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -28,6 +29,7 @@
 #include <unistd.h>
 #endif
 
+#include "llm_client.h"
 #include "utf8_util.h"
 
 namespace yuntype {
@@ -789,23 +791,62 @@ public:
         return deserializeJson(ss.str());
     }
 
+    SentenceContext buildContext(std::size_t budget, std::uint64_t sentThrough,
+                                 std::uint64_t revision, bool candidateMode) const {
+        SentenceContext ctx;
+        ctx.revision = revision;
+        const auto corrBudget = std::max<std::size_t>(budget / 3, 256);
+        if (candidateMode) {
+            ctx.corrections = corrections(std::min<std::size_t>(corrBudget, 1024));
+            return ctx;
+        }
+        ctx.replayMode = true;
+        ctx.turns = replayTurns(budget);
+        ctx.history = newText(budget, ctx.turns.empty() ? 0 : sentThrough);
+        ctx.summary = summary_;
+
+        // Revisions alone cannot tell whether a correction survived compaction or trimming.
+        std::vector<std::string> fields;
+        forEachReplayTurn(ctx.turns, [&](std::string_view user, std::string_view) {
+            auto field = correctionField(user);
+            if (!field.empty()) {
+                fields.push_back(std::move(field));
+            }
+        });
+        std::unordered_set<std::string_view> seen;
+        ctx.corrections = selectCorrections(corrBudget, [&](std::string_view entry, std::uint64_t) {
+            return seen.insert(entry).second &&
+                   std::none_of(fields.begin(), fields.end(), [&](const auto &field) {
+                       return containsCorrection(field, entry);
+                   });
+        });
+        return ctx;
+    }
+
     std::string corrections(std::size_t budget, std::uint64_t after = 0) const {
+        return selectCorrections(budget, [after](std::string_view, std::uint64_t revision) {
+            return after == 0 || revision > after;
+        });
+    }
+
+private:
+    template <typename Include>
+    std::string selectCorrections(std::size_t budget, Include include) const {
         // Select newest entries that fit, then put them back in chronological order.
         std::string text;
         for (auto it = records_.rbegin(); it != records_.rend(); ++it) {
-            if ((after == 0 || it->noteRevision > after) && !it->correction.empty()) {
+            if (!it->correction.empty() && include(it->correction, it->noteRevision)) {
                 prependWithinBudget(text, it->correction, budget);
             }
         }
         for (auto it = archivedCorrections_.rbegin(); it != archivedCorrections_.rend(); ++it) {
-            if (after == 0 || it->noteRevision > after) {
+            if (include(it->text, it->noteRevision)) {
                 prependWithinBudget(text, it->text, budget);
             }
         }
         return text;
     }
 
-private:
     static constexpr std::size_t kMaxArchivedCorrections = 100;
 
     struct ArchivedCorrection {
@@ -1092,6 +1133,41 @@ private:
             return false;
         }
     };
+
+    static std::string correctionField(std::string_view user) {
+        JsonReader reader(user);
+        if (!reader.consume('{')) {
+            return {};
+        }
+        std::string key, field;
+        do {
+            if (!reader.readString(key) || !reader.consume(':')) {
+                return {};
+            }
+            if (key == "corrections") {
+                if (!reader.readString(field)) return {};
+            } else if (!reader.skipValue()) {
+                return {};
+            }
+        } while (reader.consume(','));
+        if (!reader.consume('}')) return {};
+        reader.skipWs();
+        return reader.pos == user.size() ? std::move(field) : std::string{};
+    }
+
+    static bool containsCorrection(std::string_view field, std::string_view entry) {
+        // Entries are joined with newlines, but either quoted fragment can itself span lines.
+        for (auto pos = field.find(entry); pos != std::string_view::npos;
+             pos = field.find(entry, pos + 1)) {
+            const auto before = field.substr(0, pos);
+            const auto after = field.substr(pos + entry.size());
+            if ((before.empty() || before.ends_with("」\n")) &&
+                (after.empty() || after.starts_with("\n「"))) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     static void prependWithinBudget(std::string &text, const std::string &line, std::size_t budget) {
         if (!line.empty() && text.size() + line.size() + 1 <= budget) {

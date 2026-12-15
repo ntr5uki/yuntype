@@ -422,7 +422,7 @@ void clampConfig(AppConfig &cfg) {
     cfg.shortCandidateThreshold = std::clamp(cfg.shortCandidateThreshold, 0, 200);
     cfg.candidatePageSize = std::clamp(cfg.candidatePageSize, 2, 10);
     if (cfg.triggerKey.empty()) {
-        cfg.triggerKey = "Alt+U";
+        cfg.triggerKey = "Alt+Space";
     }
     if (!cfg.models.empty() && !cfg.findActiveModel()) {
         cfg.activeModel = cfg.models.front().name;
@@ -493,7 +493,7 @@ yuntype::LlmConfig AppConfig::toLlmConfig(const std::string &keyFileFallback) co
 TriggerSpec parseTriggerKey(std::string_view spec) {
     TriggerSpec out;
     out.modifiers = 0;
-    out.vk = 'U';
+    out.vk = 0x20;
     std::string keyToken;
     std::size_t pos = 0;
     while (pos < spec.size()) {

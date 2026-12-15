@@ -12,3 +12,6 @@ Configurable=True
 
 [Addon/Dependencies]
 0=core:@FCITX_CORE_DEP@
+
+[Addon/OptionalDependencies]
+0=clipboard

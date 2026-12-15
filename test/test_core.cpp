@@ -20,7 +20,109 @@
 
 using namespace yuntype;
 
+static void testReplayedCorrections() {
+    SentenceHistory history;
+    std::optional<SentenceHistory::Draft> draft;
+    std::optional<SentenceHistory::ShadowDraft> shadow;
+    constexpr std::size_t budget = 4096;
+    const std::string first = "「非数」→「飞书」";
+    const std::string multiline = "「小\n\"\\明」→「晓\n\"\\明」";
+    const std::string last = "「公元」→「公园」";
+    CHECK(history.recordShortCommit(draft, shadow, std::nullopt, "飞书", 1, 0, 0, "非数"));
+    auto ctx = history.buildContext(budget, 0, 1, false);
+    CHECK(ctx.corrections == first);
+
+    LlmConfig config;
+    config.shortCandidateThreshold = 0;
+    std::string user;
+    buildSentenceRequestJson(config, "xiaoming", ctx, &user);
+    const std::string turn1 = "[" + jsonQuote(user) + "," + jsonQuote("小\n\"\\明") + "]";
+    history.recordCommit(draft, shadow, std::nullopt, "晓\n\"\\明", turn1.c_str(), 2, 0, 0, "小\n\"\\明");
+    CHECK(history.recordShortCommit(draft, shadow, std::nullopt, "公园", 3, 0, 0, "公元"));
+    ctx = history.buildContext(budget, 1, 3, false);
+    CHECK(ctx.corrections == last + "\n" + multiline);
+
+    // A reference forces replay even for short input. Its text is not a correction field.
+    ctx.reference = first;
+    config.shortCandidateThreshold = 50;
+    buildSentenceRequestJson(config, "qu", ctx, &user);
+    const std::string turn2 = "[" + jsonQuote(user) + ",\"去\"]";
+    history.recordCommit(draft, std::nullopt, "去", turn2.c_str(), 4);
+    ctx = history.buildContext(budget, 3, 4, false);
+    CHECK(ctx.turns == turn1 + "\n" + turn2 + "\n");
+    CHECK(ctx.corrections.empty());
+    ctx = history.buildContext(turn2.size() + 1, 3, 4, false);
+    CHECK(ctx.turns == turn2 + "\n");
+    CHECK(ctx.corrections == first);
+
+    history.beginCompaction(budget);
+    history.finishCompaction("摘要", 5);
+    ctx = history.buildContext(budget, 3, 5, false);
+    CHECK(ctx.turns == turn2 + "\n");
+    CHECK(ctx.corrections == first);
+    CHECK(ctx.summary == "摘要" && ctx.revision == 5 && ctx.replayMode);
+    const auto candidates = history.buildContext(budget, 3, 5, true);
+    CHECK(candidates.turns.empty() && candidates.summary.empty() && !candidates.replayMode);
+    CHECK(candidates.corrections == first + "\n" + last + "\n" + multiline);
+
+    SentenceHistory loaded;
+    CHECK(loaded.deserializeJson(history.serializeJson(3)));
+    ctx = loaded.buildContext(budget, 1, 2, false);
+    CHECK(ctx.corrections == first);
+    config.shortCandidateThreshold = 0;
+    buildSentenceRequestJson(config, "hao", ctx, &user);
+    const std::string turn3 = "[" + jsonQuote(user) + ",\"好\"]";
+    loaded.recordCommit(draft, std::nullopt, "好", turn3.c_str(), 3);
+    CHECK(loaded.buildContext(budget, 2, 3, false).corrections.empty());
+    CHECK(history.deserializeJson(loaded.serializeJson(2)));
+    CHECK(history.buildContext(budget, 1, 2, false).corrections.empty());
+    CHECK(history.buildContext(turn3.size() + 1, 1, 2, false).corrections == last + "\n" + multiline);
+}
+
+static void testCorrectionBoundaries() {
+    SentenceHistory history;
+    std::optional<SentenceHistory::Draft> draft;
+    std::optional<SentenceHistory::ShadowDraft> shadow;
+    CHECK(history.recordShortCommit(draft, shadow, std::nullopt, "晓明", 1, 0, 0, "小明"));
+    const std::string entry = "「小明」→「晓明」";
+    const std::string object = R"({"corrections":"「小明」→「晓明」","pinyin":"x"})";
+    auto add = [&](const std::string &user, const std::string &assistant) {
+        const auto turn = "[" + jsonQuote(user) + "," + jsonQuote(assistant) + "]";
+        history.recordCommit(draft, std::nullopt, "正文", turn.c_str(), 2);
+    };
+    add(entry, object);
+    add("{\"history\":" + jsonQuote(object) + ",\"extra\":" + object +
+            ",\"pinyin\":" + jsonQuote(entry) + "}", "正文");
+    add(R"({"corrections":"「前\n「小明」→「晓明」\n后」→「新」","pinyin":"x"})", "正文");
+    add(object, ""); // Not replayed without an assistant reply.
+    history.recordCommit(draft, std::nullopt, "新正文", nullptr, 3);
+    const auto ctx = history.buildContext(4096, 2, 3, false);
+    CHECK(ctx.history == "新正文");
+    CHECK(ctx.corrections == entry);
+}
+
+static void testCorrectionBudget() {
+    SentenceHistory history;
+    std::optional<SentenceHistory::Draft> draft;
+    std::optional<SentenceHistory::ShadowDraft> shadow;
+    // Only the newest three of these four entries fit in the 256-byte correction budget.
+    for (int i = 0; i < 4; ++i) {
+        CHECK(history.recordShortCommit(draft, shadow, std::nullopt, std::string(32, 'a' + i),
+                                        i + 1, 0, 0, std::string(32, 'x')));
+    }
+    const auto ctx = history.buildContext(512, 0, 4, false);
+    const auto first = "「" + std::string(32, 'x') + "」→「" + std::string(32, 'a') + "」";
+    CHECK(ctx.corrections.find(first) == std::string::npos);
+    const auto user = "{\"corrections\":" + jsonQuote(ctx.corrections) + ",\"pinyin\":\"x\"}";
+    const auto turn = "[" + jsonQuote(user) + ",\"新\"]";
+    history.recordCommit(draft, std::nullopt, "新", turn.c_str(), 5);
+    CHECK(history.buildContext(512, 4, 5, false).corrections == first);
+}
+
 int main() {
+    testReplayedCorrections();
+    testCorrectionBoundaries();
+    testCorrectionBudget();
     // 1. UTF-8 utilities
     CHECK(utf8Length("") == 0);
     CHECK(utf8Length("abc") == 3);
