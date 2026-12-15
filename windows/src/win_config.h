@@ -20,7 +20,7 @@ struct ModelProfile {
 
 struct AppConfig {
     bool enabled = true;
-    std::string triggerKey = "Alt+U";
+    std::string triggerKey = "Alt+Space";
     bool historyEnabled = true;
     int historyCount = 30;
     int persistIdleSeconds = 30;

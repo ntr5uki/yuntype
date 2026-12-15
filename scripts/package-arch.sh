@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-RAW_VERSION=${1:-0.1.21-1}
+RAW_VERSION=${1:-0.1.24-1}
 if [[ "$RAW_VERSION" == *-* ]]; then
   VERSION="${RAW_VERSION%-*}"
   PKGREL="${RAW_VERSION##*-}"
@@ -44,6 +44,7 @@ build() {
     mkdir -p build
     local cflags libs fcitx_ver fcitx_minor
     cflags="$(pkg-config --cflags Fcitx5Core Fcitx5Config Fcitx5Utils)"
+    cflags+=" -I$(pkg-config --variable=includedir Fcitx5Module)/fcitx-module/clipboard"
     libs="$(pkg-config --libs Fcitx5Core Fcitx5Config Fcitx5Utils)"
     fcitx_ver="$(pkg-config --modversion Fcitx5Core)"
     fcitx_minor="$(printf '%s' "$fcitx_ver" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')"

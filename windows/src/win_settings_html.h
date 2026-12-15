@@ -167,12 +167,12 @@ inline constexpr const char *kSettingsPageHtml = R"YUNTYPE_HTML(<!doctype html>
     <div class="row">
       <label>触发快捷键</label>
       <select id="triggerKey">
-        <option value="Alt+U">Alt + U（默认）</option>
+        <option value="Alt+Space">Alt + Space（默认）</option>
+        <option value="Alt+U">Alt + U</option>
         <option value="Ctrl+U">Ctrl + U</option>
         <option value="Ctrl+Shift+U">Ctrl + Shift + U</option>
         <option value="Alt+S">Alt + S</option>
         <option value="Ctrl+Shift+S">Ctrl + Shift + S</option>
-        <option value="Alt+Space">Alt + Space</option>
         <option value="F9">F9</option>
       </select>
     </div>
@@ -332,7 +332,7 @@ function readEditorIntoState() {
 function collectState() {
   readEditorIntoState();
   state.enabled = document.getElementById('enabled').checked;
-  state.trigger_key = document.getElementById('triggerKey').value.trim() || 'Alt+U';
+  state.trigger_key = document.getElementById('triggerKey').value.trim() || 'Alt+Space';
   state.short_candidate_threshold = parseInt(document.getElementById('shortThreshold').value, 10) || 0;
   state.candidate_page_size = parseInt(document.getElementById('pageSize').value, 10) || 5;
   state.auto_start = document.getElementById('autoStart').checked;
@@ -475,7 +475,7 @@ document.getElementById('btnClearHistory').onclick = async () => {
   try {
     state = await api('/api/state');
     document.getElementById('enabled').checked = !!state.enabled;
-    const rawKey = (state.trigger_key || 'Alt+U').replace(/^Control\+/i, 'Ctrl+');
+    const rawKey = (state.trigger_key || 'Alt+Space').replace(/^Control\+/i, 'Ctrl+');
     const tkEl = document.getElementById('triggerKey');
     if (!Array.from(tkEl.options).some(o => o.value === rawKey)) {
       const opt = document.createElement('option');

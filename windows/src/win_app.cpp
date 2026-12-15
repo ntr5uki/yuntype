@@ -1337,28 +1337,8 @@ yuntype::SentenceContext WinApp::buildHistoryContext(bool candidateMode) {
             }
         }
     }
-    const std::size_t budget = client_.historyBudget();
-    const std::size_t corrBudget = std::max<std::size_t>(budget / 3, 256);
-    if (candidateMode) {
-        return yuntype::SentenceContext{
-            {},
-            {},
-            {},
-            history_.corrections(std::min<std::size_t>(corrBudget, 1024), 0),
-            historyRevision_,
-            false,
-        };
-    }
-    std::string turns = history_.replayTurns(budget);
-    const std::uint64_t after = turns.empty() ? 0 : notesSentThrough_;
-    return yuntype::SentenceContext{
-        std::move(turns),
-        history_.newText(budget, after),
-        history_.summary(),
-        history_.corrections(corrBudget, after),
-        historyRevision_,
-        true,
-    };
+    return history_.buildContext(client_.historyBudget(), notesSentThrough_, historyRevision_,
+                                 candidateMode);
 }
 
 void WinApp::startLoadMoreCandidates() {

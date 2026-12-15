@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fcitx-config/configuration.h>
@@ -33,7 +34,7 @@ FCITX_CONFIGURATION(
     YunTypeConfig,
     fcitx::Option<bool> enabled{this, "Enabled", "启用云打整句大模型输入", true};
     fcitx::Option<fcitx::Key> triggerKey{
-        this, "TriggerKey", "触发整句转换快捷键", fcitx::Key("Alt+U")};
+        this, "TriggerKey", "触发整句转换快捷键", fcitx::Key("Alt+space")};
     fcitx::Option<bool> replaceTypedPinyin{
         this, "ReplaceTypedPinyin", "直接替换光标前刚输入的拼音", true};
     fcitx::Option<bool> historyEnabled{
@@ -74,6 +75,7 @@ struct SubmittedSentence {
     bool started = false;
     std::optional<std::string> ready;
     std::optional<std::string> error;
+    std::string reference;
 };
 
 struct PendingCandidates {
@@ -105,6 +107,7 @@ class YunTypeState : public fcitx::InputContextProperty {
 public:
     std::string appAscii_;
     std::string imePreeditAscii_;
+    std::string referenceHint_;
     bool draftActive_ = false;
     std::string draft_;
     std::size_t draftCursor_ = 0;
@@ -143,7 +146,8 @@ private:
     void onFocusOut(fcitx::FocusOutEvent &event);
     void onReset(fcitx::ResetEvent &event);
 
-    bool handleTriggerKey(fcitx::InputContext *ic, YunTypeState *state, fcitx::KeyEvent &event);
+    std::pair<bool, const char *> addSelection(fcitx::InputContext *ic);
+    void handleTriggerKey(fcitx::InputContext *ic, YunTypeState *state);
     bool handleCandidateKey(fcitx::InputContext *ic, YunTypeState *state, fcitx::KeyEvent &event);
     bool handleActiveKey(fcitx::InputContext *ic, YunTypeState *state, fcitx::KeyEvent &event);
     bool startLocalInput(fcitx::InputContext *ic, YunTypeState *state, const std::string &query,
@@ -183,6 +187,7 @@ private:
     fcitx::FactoryFor<YunTypeState> factory_;
     LlmClient client_;
     SentenceHistory history_;
+    std::vector<std::string> pendingReferences_;
     std::string historyFilePath_;
     bool historyLoaded_ = false;
     bool historyDirty_ = false;

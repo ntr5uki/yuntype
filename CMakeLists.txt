@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(fcitx5-yuntype VERSION 0.1.21 LANGUAGES CXX)
+project(fcitx5-yuntype VERSION 0.1.24 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -89,6 +89,7 @@ else()
     include(GNUInstallDirs)
 
     find_package(Fcitx5Core 5.0 REQUIRED)
+    find_package(Fcitx5Module REQUIRED COMPONENTS Clipboard)
     find_package(Fcitx5Config 5.0 REQUIRED)
     find_package(Fcitx5Utils 5.0 REQUIRED)
 
@@ -110,6 +111,7 @@ else()
     target_link_libraries(yuntype PRIVATE
         yuntype_core
         Fcitx5::Core
+        Fcitx5::Module::Clipboard
         Fcitx5::Config
         Fcitx5::Utils
     )
@@ -158,6 +160,7 @@ else()
         target_link_libraries(test_yuntype PRIVATE
             yuntype_core
             Fcitx5::Core
+            Fcitx5::Module::Clipboard
             Fcitx5::Config
             Fcitx5::Utils
         )

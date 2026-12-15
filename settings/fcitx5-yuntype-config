@@ -12,7 +12,7 @@ import urllib.request
 import uuid
 
 APP_ID = "org.fcitx.Fcitx5.YunType.Config"
-VERSION = "@VERSION@" if not "@VERSION@".startswith("@") else "0.1.21"
+VERSION = "@VERSION@" if not "@VERSION@".startswith("@") else "0.1.24"
 
 XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 XDG_DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
@@ -30,7 +30,7 @@ WOWTYPE_KEY_FILE = os.path.join(XDG_CONFIG, "wowtype", "translate.key")
 
 DEFAULTS = {
     "Enabled": "True",
-    "TriggerKey": "Alt+U",
+    "TriggerKey": "Alt+space",
     "ReplaceTypedPinyin": "True",
     "HistoryEnabled": "False",
     "HistoryCount": "3",
@@ -79,12 +79,12 @@ THINKING_MODE_BY_ID = {item[1]: item for item in THINKING_MODES}
 RESERVED_REQUEST_KEYS = {"model", "messages", "stream"}
 
 TRIGGER_KEYS = [
-    ("Alt + U（默认）", "Alt+U"),
+    ("Alt + Space（默认）", "Alt+space"),
+    ("Alt + U", "Alt+U"),
     ("Ctrl + U", "Control+U"),
     ("Ctrl + Shift + U", "Control+Shift+U"),
     ("Alt + S", "Alt+S"),
     ("Ctrl + Shift + S", "Control+Shift+S"),
-    ("Alt + Space", "Alt+space"),
 ]
 
 PROVIDERS = [
@@ -105,6 +105,7 @@ ADDON_BUS = (
     "/org/fcitx/YunType",
     "org.fcitx.Fcitx.YunType1",
 )
+ADD_CONTEXT_COMMAND = "fcitx5-yuntype-config --add-context"
 FCITX_CONTROLLER = (
     "org.fcitx.Fcitx5",
     "/controller",
@@ -660,8 +661,10 @@ def run_self_test():
         vals, extra = read_config(cfg_path)
         assert vals == DEFAULTS and extra == []
 
-        assert ("Alt + Space", "Alt+space") in TRIGGER_KEYS
-        vals["TriggerKey"] = "Alt+space"
+        assert DEFAULTS["TriggerKey"] == "Alt+space"
+        assert ("Alt + Space（默认）", "Alt+space") in TRIGGER_KEYS
+        assert ("Alt + U", "Alt+U") in TRIGGER_KEYS
+        vals["TriggerKey"] = "Alt+U"
         vals["HistoryEnabled"] = "True"
         vals["HistoryCount"] = "15"
         vals["PersistIdleSeconds"] = "45"
@@ -674,7 +677,7 @@ def run_self_test():
         write_config(vals, ["# comment\n"], cfg_path)
 
         loaded, loaded_extra = read_config(cfg_path)
-        assert loaded["TriggerKey"] == "Alt+space"
+        assert loaded["TriggerKey"] == "Alt+U"
         assert loaded["HistoryEnabled"] == "True"
         assert loaded["HistoryCount"] == "15"
         assert loaded["PersistIdleSeconds"] == "45"
@@ -817,6 +820,38 @@ if "--self-test" in sys.argv:
     sys.exit(0)
 
 import gi  # noqa: E402
+
+if sys.argv[1:] == ["--add-context"]:
+    from gi.repository import Gio, GLib
+
+    bus = None
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        reply = bus.call_sync(
+            *ADDON_BUS, "AddSelection", None, GLib.VariantType("(s)"),
+            Gio.DBusCallFlags.NO_AUTO_START, 2000, None,
+        )
+        message, = reply.unpack()
+        status = 0
+    except GLib.Error as exc:
+        if Gio.DBusError.get_remote_error(exc) == "org.fcitx.Fcitx.YunType.SelectionUnavailable":
+            Gio.DBusError.strip_remote_error(exc)
+            message = exc.message
+        else:
+            message = "无法联系云打，请确认已启动支持 Alt+R 的 Fcitx 5 云打插件"
+        status = 1
+    print(message, file=sys.stderr if status else sys.stdout)
+    if bus is not None:
+        try:
+            bus.call_sync(
+                "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications", "Notify",
+                GLib.Variant("(susssasa{sv}i)", ("云打", 0, "", "云打", message, [], {}, 1800)),
+                None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None,
+            )
+        except GLib.Error:
+            pass
+    sys.exit(status)
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -1013,12 +1048,24 @@ class SettingsWindow(Adw.ApplicationWindow):
             keys.append(current_key)
         self.trigger_keys = keys
         key_row = Adw.ComboRow(title="触发快捷键", model=Gtk.StringList.new(labels))
+        key_row.set_subtitle("按下快捷键立即转换")
         key_row.set_selected(keys.index(current_key))
         key_row.connect(
             "notify::selected",
             lambda r, _p: self.set_value("TriggerKey", self.trigger_keys[r.get_selected()]),
         )
         main_group.add(key_row)
+
+        read_row = Adw.ActionRow(
+            title="Alt + R（Read）加入划选原文",
+            subtitle=f"在只读页面引用时，请将系统快捷键 Alt+R 绑定到以下命令。\n{ADD_CONTEXT_COMMAND}",
+        )
+        copy_command = Gtk.Button(
+            icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER, tooltip_text="复制全局快捷键命令"
+        )
+        copy_command.connect("clicked", lambda *_: self.get_clipboard().set(ADD_CONTEXT_COMMAND))
+        read_row.add_suffix(copy_command)
+        main_group.add(read_row)
 
         main_group.add(
             self.make_switch(
