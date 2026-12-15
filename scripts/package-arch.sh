@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-RAW_VERSION=${1:-0.1.24-1}
+RAW_VERSION=${1:-$(<VERSION)-1}
 if [[ "$RAW_VERSION" == *-* ]]; then
   VERSION="${RAW_VERSION%-*}"
   PKGREL="${RAW_VERSION##*-}"
@@ -27,17 +27,18 @@ checksum=$(sha256sum "$work/fcitx5-yuntype-src.tar")
 pkgname=fcitx5-yuntype
 pkgdesc='YunType: background LLM full-sentence pinyin conversion and in-place replacement module for Fcitx 5'
 arch=('x86_64')
-url='https://github.com/Gloridust/fcitx5-yuntype'
+url='https://github.com/ntr5uki/yuntype'
 license=('MIT')
 depends=('fcitx5' 'curl' 'python' 'python-gobject' 'gtk4' 'libadwaita')
 makedepends=('cmake' 'pkgconf')
+checkdepends=('dbus' 'fcitx5-chinese-addons')
 options=('!debug')
 source=('fcitx5-yuntype-src.tar')
 
 build() {
   cd "$srcdir" || return
   if command -v cmake >/dev/null 2>&1; then
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVERSION="$pkgver" \
       -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_TESTING=ON
     cmake --build build -j"$(nproc)"
   else
@@ -59,10 +60,7 @@ build() {
     g++ -std=c++20 -O2 -Icore \
       test/test_core.cpp core/llm_client.cpp -pthread \
       -o build/test_core
-    g++ -std=c++20 -O2 -Icore \
-      test/test_win_config.cpp windows/src/win_config.cpp core/llm_client.cpp -pthread \
-      -o build/test_win_config
-    sed -e "s|@PROJECT_VERSION@|$pkgver|g" \
+    sed -e "s|@VERSION@|$pkgver|g" \
         -e "s|@FCITX_CORE_DEP@|${fcitx_minor}.0|g" \
         conf/yuntype.conf.in > build/yuntype.conf
     sed -e "s|@VERSION@|$pkgver|g" \
@@ -74,9 +72,16 @@ build() {
 check() {
   cd "$srcdir" || return
   ./build/test_core
-  ./build/test_win_config
-  ./build/test_yuntype
-  python3 settings/fcitx5-yuntype-config --self-test
+  dbus-run-session -- ./build/test_yuntype
+  # A missing optional pinyin engine may be skipped locally, but never in CI.
+  ./build/test_yuntype --local-ime || {
+    local status=$?
+    if [[ $status != 77 || ${CI:-} == true ]]; then
+      return "$status"
+    fi
+    printf '%s\n' 'Skipping local IM test (install fcitx5-chinese-addons to run it).'
+  }
+  python3 build/fcitx5-yuntype-config --self-test
 }
 
 package() {
@@ -97,9 +102,14 @@ PKGBUILD
 } > "$work/PKGBUILD"
 
 cd "$work"
+# A local checkout can use the g++ fallback without installing CMake.
+options=(--noconfirm --force --nosign --check)
+if [[ ${CI:-} != true ]]; then
+  options+=(-d)
+fi
 PKGDEST="$OUT" PKGEXT=.pkg.tar.zst BUILDDIR="$work" SRCDEST="$work" \
-  SRCPKGDEST="$work" LOGDEST="$work" makepkg --noconfirm --force --nosign -d
+  SRCPKGDEST="$work" LOGDEST="$work" makepkg "${options[@]}"
 file="$OUT/fcitx5-yuntype-$VERSION-$PKGREL-$(uname -m).pkg.tar.zst"
 [[ -s "$file" ]] || { echo "makepkg did not generate $file" >&2; exit 1; }
-sha256sum "$file" > "$file.sha256"
+(cd "$OUT" && sha256sum "${file##*/}") > "$file.sha256"
 printf '%s\n' "$file"

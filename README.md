@@ -1,58 +1,66 @@
-# fcitx5-yuntype（云打）
+# 云打（fcitx5-yuntype）
 
-Fcitx 5 后台常驻的大模型整句拼音转换模块（`Category=Module`）。**不占用输入法名额**，无论你当前使用的是英文键盘（`keyboard-us`）、原版 `WowType`、`Rime` 还是官方拼音，都可以随时使用。
+云打是 Linux 上的 Fcitx 5 拼音输入增强模块。你可以保持英文键盘，打好拼音再按 **Alt+Space**。短词交给本地输入法选词和翻页，长句交给你配置的 OpenAI 兼容模型转换。云打作为后台模块运行，无需在输入法列表里再添加一项。
 
-## 核心特性
+## 在 Arch Linux 上安装
 
-1. **两种无缝触发方式（共用同一个快捷键，默认 `Alt+Space`）**
-   - **方式一（推荐）：先打拼音 → 一键退格替换（终端与 GUI 通用）**
-     - 直接在终端或任意输入框里敲一整句拼音（如 `ni mingtian you shijian ma`，或者在命令行引号内 `git commit -m "xiufu zhengju shuru`），敲完按一次 `Alt+Space`：
-     - 模块会自动计算刚才连续输入的拼音长度 $N$，给终端/应用连发 $N$ 个 `BackSpace` 删掉拼音，并在原地替换为大模型转换好的中文整句（如 `你明天有时间吗？`）。
-     - 若在前台中文输入法的预编辑区（Preedit）已经敲了一串拼音尚未上屏，按一次 `Alt+Space` 也会直接清空前台预编辑并交由大模型整句转换上屏。
-     - 若在支持 `SurroundingText` 的 GUI 应用中用鼠标/键盘选中了一段拼音，按 `Alt+Space` 会直接将选区原地替换为转换结果。
-   - **方式二：先按 `Alt+Space` 进入独立整句草稿框**
-     - 当光标前没有刚打的拼音时，按 `Alt+Space` 进入下划线整句草稿框，输入整句拼音后按 `回车` 或再按 `Alt+Space` 提交转换；等待期间可连续输入下一句，按顺序自动上屏；按 `Esc` 可取消或还原。
-   - **用 Alt+R 引用划选原文（Linux）**。选中要参考的文字，按 `Alt+R`（Read）。云打会提示“已加入上下文”。然后回到回复框打拼音，照常按 `Alt+Space`，按下即转换。也可以在云打草稿框按回车提交。
-   - **在浏览器只读页面或其他窗口原地引用**。在桌面系统设置中添加自定义快捷键，按键填 `Alt+R`，命令填 `fcitx5-yuntype-config --add-context`。命令也可在云打设置中复制。在已获得输入焦点的应用内，可直接使用插件的 `Alt+R`。
-   - 引用先暂存在内存，可跨窗口连续加入多段，合计最多 2000 个字符。下一次提交拼音时随整句请求发送，短词也交给模型。输入框选区或系统鼠标选区（PRIMARY）可用于引用。普通剪贴板（Ctrl+C）不会用于此功能。开启「跨窗口记住近期输入」后，上屏的引用轮次会随整句历史保存并重放。
-2. **Linux 本地短拼音与云端候选**
-   - 在「整句输入 → 本地短拼音 → 短拼音交给」选择当前 Fcitx 5 输入法组中的候选输入法，默认使用组内默认输入法（若为键盘则取组内第一个非键盘输入法）。例如输入 `wo zai ` 再按 `Alt+Space`，本地输入法收到 `wozai`，可直接翻页、选词；选完自动返回原输入法，`Esc` 还原带空格的原文。在整句草稿框里取消会返回草稿。目标输入法使用自身当前的输入方案。
-   - 本地短拼音默认最多 8 个小写字母，设置中可调整至 1–50 个。中间和末尾的空格都不计数。较长输入、包含其他字符的输入或组中没有可用候选输入法时，沿用云端转换并保留原空格。选择「云端转换」可以让所有输入沿用云端流程。
-   - 当提交的拼音长度（去首尾空格）不超过设定阈值（界面可配置 `0–200`，默认 `50`，`0` 为关闭）时，自动切换至专用短输入候选提示词并通过 Fcitx 5 原生 `CommonCandidateList` 弹出候选框（样式完全跟随当前 Fcitx 5 皮肤）；短输入请求不附带大段历史正文与多轮记录，普通短打不写入正文历史，仅在原地修正上一句或选择非首选项时记录「历史修正」，让长句多轮前缀缓存保持纯净高效。
-   - 支持配置「候选框单页显示上限」（`2–10`，默认 `5`，满 10 项时第 10 项用 `0` 选词），首屏直接按单页条数生成以保证极速响应；支持数字键/鼠标点选、`Space`/`Enter` 确认、`-`/`=` 与 `PageUp`/`PageDown` 翻页、方向键跨页选词；**翻到末页再按 `=` 或任意页按 `+`** 可通过临时多轮续问（复用本次 KV 前缀缓存、不污染历史）继续让模型补充下一页新候选；按 `Esc` 取消并还原拼音、`BackSpace` 退回草稿框、直接继续输入自动上屏高亮项。
-3. **跨窗口历史上下文、人工改错记忆、自动落盘与后台摘要压缩**
-   - 可选开启「跨窗口记住近期输入」，在 GUI 应用中自动通过 `SurroundingText`、在终端等不支持 `SurroundingText` 的应用中自动通过「影子缓冲区 + 虚拟光标」识别用户对上屏结果的修改（包括退格/方向键改字、选中覆盖，以及退格后再次 `Alt+Space` 替换，如 `「王小明」→「王晓明」`），在后续请求中采用多轮对话前缀重放（兼容 DeepSeek / OpenAI 前缀缓存）以及后台滚动摘要压缩。
-   - 采用「脏标记 + 可配置闲置落盘冷却（默认 30 秒）+ 最大强制落盘时长（默认 300 秒）+ 退出 `save()` 兜底」策略自动原子落盘至 `~/.local/share/fcitx5-yuntype/history.json`（`0600` 权限），重启 `fcitx5` 后自动恢复；点击设置页「清空」可同步清除内存与磁盘记录。
-4. **多模型配置、思考模式控制与一键切换**
-   - 设置界面支持保存多套大模型配置（各自独立名称、接口地址、API Key、模型名、思考模式/自定义额外请求 JSON 与备注，以 `0600` 权限保存于 `~/.config/fcitx5-yuntype/models.json`），支持点击条目回填编辑、实时测试、保存写回以及一键点击「使用」切换生效；新建模型默认不传思考控制参数，可按需选择常见关闭思考预设或自定义 JSON 合并至请求体顶层。
-5. **极简轻量**
-   - 无需绑定几十 MB 的本地词库，C++ 模块 + GTK4/libadwaita 独立设置界面（`fcitx5-yuntype-config`）打包后体积轻巧。
-
-## 构建与打包（Arch Linux）
+从 [Releases](https://github.com/ntr5uki/yuntype/releases) 下载同一版本的 `.pkg.tar.zst` 和 `.sha256` 文件，放到同一目录。以 `0.2.0-1` 为例，在下载目录运行以下命令。
 
 ```bash
-./scripts/package-arch.sh 0.1.24-1 dist
-sudo pacman -U dist/fcitx5-yuntype-0.1.24-1-x86_64.pkg.tar.zst
+sha256sum -c fcitx5-yuntype-0.2.0-1-x86_64.pkg.tar.zst.sha256
+sudo pacman -U ./fcitx5-yuntype-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
-## 构建与运行（Windows 10 / 11 伴随工具壳）
+重启 Fcitx 5，在应用菜单打开「云打（YunType）设置」，或运行 `fcitx5-yuntype-config`。
 
-本仓库采用跨平台同仓分层结构：`core/` 为 Linux / Windows 共用 C++20 核心，`windows/` 为零第三方运行库依赖的单文件伴随工具（WinHTTP 流式 SSE + 全局钩子 + 4 级 UIA/MSAA/Win32 光标跟随 + 贴边无焦点候选框 + 本地设置页）。
+1. 在「模型服务」配置接口地址、模型名和 API Key，测试后启用。支持保存和切换多套配置，以及调整思考模式和额外请求 JSON。
+2. 在「整句输入 → 本地短拼音」选择当前 Fcitx 5 输入法组里的拼音、双拼或 Rime 等引擎。要用官方拼音，可以安装 `fcitx5-chinese-addons` 并把拼音加入输入法组。
+3. 输入 `ni mingtian you shijian ma`，按 `Alt+Space` 转换。如果桌面已占用这个组合键，可以在云打设置里改用 `Alt+U` 等快捷键。
 
-在 Windows 上使用 Visual Studio 2022（含 C++ 桌面开发工作负载）和 CMake 编译：
+## 输入和选词
 
-```powershell
-cmake -S . -B build -A x64 -DBUILD_TESTING=ON
-cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
-```
+- **原地转换**。在输入框或终端打好拼音再按快捷键。云打会替换光标前的拼音，也支持转换前台输入法正在预编辑的拼音。应用支持 `SurroundingText` 时，可以选中一段拼音再转换。
+- **草稿框**。光标前没有待转换的拼音时，按快捷键打开草稿框。按回车或再次按快捷键提交，按 `Esc` 取消。等待结果时可以继续输入下一句，结果按顺序上屏。
+- **本地短词**。默认最多 8 个小写字母，可调至 1–50，空格不计入长度。比如 `wo zai ` 会以 `wozai` 交给本地引擎，选完词自动切回原输入法。按 `Esc` 恢复带空格的原文，草稿框输入会返回草稿。默认选择组内默认输入法，若为键盘则取首个非键盘输入法。找不到可用引擎或选择「云端转换」时走模型转换。
+- **云端候选**。默认对长度不超过 50 的短输入使用候选模式，阈值可设为 0–200，0 表示关闭。每页可设 2–10 项。用数字键或鼠标选词，`0` 对应第十项。方向键移动，`Space` 或 `Enter` 确认，`-` / `=` 或 `PageUp` / `PageDown` 翻页。末页按 `=` 或任意页按 `+` 请求更多候选。`BackSpace` 返回草稿，`Esc` 取消，直接继续打字会先提交高亮项。
 
-编译完成后直接运行 `build\Release\yuntype.exe`（绿色单文件，配置文件位于 `%APPDATA%\yuntype\`，历史位于 `%LOCALAPPDATA%\yuntype\history.json`）；也可直接通过 `.github/workflows/windows-build.yml` 在 GitHub Actions 自动产出 `yuntype-windows-x64.zip`。
+## 用 Alt+R 引用原文
 
-## 打开设置界面
+划选一段含有人名或术语的文字，按 **Alt+R（Read）**。看到“已加入上下文”后，打好回复的拼音，照常按 `Alt+Space`。例如原文中出现了“齐铭”，模型转换 `qiming` 时就能参考这个写法。
 
-安装后可在应用菜单打开 **「云打（YunType）整句输入设置」**，或在终端运行：
+输入框内可以直接使用 `Alt+R`。如果要在浏览器的只读消息区原地按键，请在桌面系统设置中添加自定义快捷键，将 `Alt+R` 绑定到以下命令。也可以在云打设置里复制命令。
 
 ```bash
-fcitx5-yuntype-config
+fcitx5-yuntype-config --add-context
 ```
+
+云打使用输入框选区或 Fcitx 剪贴板模块提供的鼠标选区（PRIMARY），不会用 `Ctrl+C` 剪贴板补位。引用暂存在内存，可跨窗口加入多段，合计最多 2000 个字符。下次提交拼音时会连同引用一起发给配置的模型，短词也会走整句转换。请避免划选密码、密钥等敏感信息。
+
+## 历史和隐私
+
+- 「跨窗口记住近期输入」默认关闭。开启后，云打会记录近期整句、随整句提交的引用和识别到的更正，在后续整句请求中重放历史，便于模型服务复用前缀缓存。旧历史可以压缩为摘要。
+- 支持 `SurroundingText` 的应用可通过光标周围的文本识别更正。终端等应用使用短期按键记录追踪局部修改。普通云端短输入候选只使用更正参考，选中非首项或修正上一句时可以记录更正。
+- 历史默认在闲置 30 秒后写入 `~/.local/share/fcitx5-yuntype/history.json`，最长等待 300 秒。设置页可清空内存和磁盘历史。模型配置保存在 `~/.config/fcitx5-yuntype/models.json`。两个文件的权限均为 `0600`。
+
+## 构建、测试和发布
+
+在 Arch Linux x86_64 上安装依赖后，以普通用户运行打包脚本。脚本从 `VERSION` 读取版本号，构建产物在 `dist/`。
+
+```bash
+sudo pacman -S --needed base-devel cmake dbus curl fcitx5 fcitx5-chinese-addons python python-gobject gtk4 libadwaita
+./scripts/package-arch.sh
+./scripts/check-arch-package.sh "dist/fcitx5-yuntype-$(<VERSION)-1-x86_64.pkg.tar.zst"
+```
+
+单独开发或测试时可以直接使用 CMake。集成测试使用本机模拟服务，无需模型密钥。未安装官方拼音引擎时，本地 CTest 会跳过对应测试。
+
+```bash
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build --parallel
+(cd build && dbus-run-session -- ctest --output-on-failure)
+```
+
+- 提交到 `master` 的 PR 和合并后的主线都会运行 [Linux CI](.github/workflows/ci.yml)。CI 会运行核心、Fcitx 集成、真实拼音引擎和设置界面测试，随后从 pacman 包中加载插件。试用包和校验文件可在该次 Actions 运行的 `yuntype-arch-x86_64` 中下载。试用包使用 `-0.运行编号`，同版本正式包使用 `-1`。
+- 维护者在 `master` 上推送与 `VERSION` 一致的标签（如 `v0.2.0`）时，[发布工作流](.github/workflows/release.yml) 会重新构建并校验包，创建带安装包和 SHA256 文件的 GitHub Release 草稿。核对后手动发布。
+
+早期 Windows 伴随程序已停止维护，源码和原有构建说明保留在 [archive/windows](https://github.com/ntr5uki/yuntype/tree/archive/windows)。

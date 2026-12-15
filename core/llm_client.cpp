@@ -10,17 +10,9 @@
 #include <sstream>
 #include <thread>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <winhttp.h>
-#else
 #include <csignal>
 #include <sys/wait.h>
 #include <unistd.h>
-#endif
 
 namespace yuntype {
 
@@ -47,9 +39,7 @@ constexpr const char *kCompactionPrompt =
     "优先保留人名、地名、项目名、术语、固定写法和当前话题。同一事项有明确修订时，以最新表述为准。不要把一次改写归纳为长期偏好。\n"
     "只输出 120 字以内的中文摘要，不要解释、分点或加标题。";
 
-#ifndef _WIN32
 constexpr const char *kHttpMark = "<<<FCITX5-YUNTYPE-HTTP ";
-#endif
 constexpr std::size_t kHistoryBudget = 128 * 1024;
 
 std::string_view trimView(std::string_view sv) {
@@ -108,7 +98,6 @@ std::string readKeyFile(const std::string &path) {
     if (std::string key = readOne(path); !key.empty()) {
         return key;
     }
-#ifndef _WIN32
     // Fallback to WowType's translate.key if present
     const char *xdg = std::getenv("XDG_CONFIG_HOME");
     std::string fallback;
@@ -118,9 +107,6 @@ std::string readKeyFile(const std::string &path) {
         fallback = std::string(home) + "/.config/wowtype/translate.key";
     }
     return readOne(fallback);
-#else
-    return {};
-#endif
 }
 
 std::string resolveApiKey(const LlmConfig &config) {
@@ -142,7 +128,6 @@ std::string redactKey(std::string text, const std::string &key) {
     return text;
 }
 
-#ifndef _WIN32
 std::string curlQuote(std::string_view value) {
     std::string out;
     out.reserve(value.size() + 2);
@@ -190,7 +175,6 @@ std::string buildCurlConfig(const LlmConfig &config, const std::string &key, con
     out += "data-binary = " + curlQuote(body) + "\n";
     return out;
 }
-#endif
 
 // Parse a JSON string starting right after the opening '"' at `pos`.
 // Advances `pos` past the closing '"'.
@@ -930,17 +914,6 @@ struct LlmClient::JobBox {
     mutable std::mutex mutex;
     std::uint64_t id = 0;
     Snapshot snap;
-#ifdef _WIN32
-    HINTERNET activeRequest = nullptr;
-
-    void cancelTransportLocked() {
-        if (activeRequest != nullptr) {
-            HINTERNET h = activeRequest;
-            activeRequest = nullptr;
-            ::WinHttpCloseHandle(h);
-        }
-    }
-#else
     pid_t childPid = -1;
 
     void cancelTransportLocked() {
@@ -949,7 +922,6 @@ struct LlmClient::JobBox {
             childPid = -1;
         }
     }
-#endif
 };
 
 namespace {
@@ -961,11 +933,7 @@ void failJob(const std::shared_ptr<LlmClient::JobBox> &box, std::uint64_t jobId,
     if (box->id == jobId) {
         box->snap.state = JobState::Error;
         box->snap.error = std::move(msg);
-#ifdef _WIN32
-        box->activeRequest = nullptr;
-#else
         box->childPid = -1;
-#endif
     }
 }
 
@@ -1028,184 +996,6 @@ void finalizeHttpResponse(const std::shared_ptr<LlmClient::JobBox> &box, std::ui
         }
     }
 }
-
-#ifdef _WIN32
-
-std::wstring utf8ToWide(std::string_view s) {
-    if (s.empty()) {
-        return {};
-    }
-    const int needed = ::MultiByteToWideChar(
-        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (needed <= 0) {
-        return {};
-    }
-    std::wstring out(static_cast<std::size_t>(needed), L'\0');
-    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
-    return out;
-}
-
-void runHttpJob(std::shared_ptr<LlmClient::JobBox> box, std::uint64_t jobId,
-                LlmConfig config, std::string body, std::string userContent,
-                std::uint64_t revision, bool parseMultiCandidates) {
-    const std::string key = resolveApiKey(config);
-    const std::wstring urlW = utf8ToWide(config.endpoint());
-    if (urlW.empty()) {
-        failJob(box, jobId, key, "接口地址无效");
-        return;
-    }
-
-    URL_COMPONENTS parts{};
-    parts.dwStructSize = sizeof(parts);
-    parts.dwSchemeLength = static_cast<DWORD>(-1);
-    parts.dwHostNameLength = static_cast<DWORD>(-1);
-    parts.dwUrlPathLength = static_cast<DWORD>(-1);
-    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-    if (!::WinHttpCrackUrl(urlW.c_str(), static_cast<DWORD>(urlW.size()), 0, &parts) ||
-        parts.dwHostNameLength == 0) {
-        failJob(box, jobId, key, "无法解析接口地址");
-        return;
-    }
-
-    const std::wstring hostW(parts.lpszHostName, parts.dwHostNameLength);
-    std::wstring pathW;
-    if (parts.dwUrlPathLength > 0) {
-        pathW.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
-    } else {
-        pathW = L"/";
-    }
-    if (parts.dwExtraInfoLength > 0) {
-        pathW.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-    }
-    const bool isHttps = (parts.nScheme == INTERNET_SCHEME_HTTPS);
-
-    const DWORD accessType = config.isLoopback()
-        ? WINHTTP_ACCESS_TYPE_NO_PROXY
-        : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-    HINTERNET hSession = ::WinHttpOpen(
-        L"YunType/1.0", accessType,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession && !config.isLoopback()) {
-        hSession = ::WinHttpOpen(
-            L"YunType/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (!hSession) {
-        failJob(box, jobId, key, "初始化 WinHTTP 失败");
-        return;
-    }
-    ::WinHttpSetTimeouts(hSession, 8000, 8000, 15000, 45000);
-
-    HINTERNET hConnect = ::WinHttpConnect(hSession, hostW.c_str(), parts.nPort, 0);
-    if (!hConnect) {
-        ::WinHttpCloseHandle(hSession);
-        failJob(box, jobId, key, "连接模型服务失败");
-        return;
-    }
-
-    const DWORD reqFlags = isHttps ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET hRequest = ::WinHttpOpenRequest(
-        hConnect, L"POST", pathW.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
-    if (!hRequest) {
-        ::WinHttpCloseHandle(hConnect);
-        ::WinHttpCloseHandle(hSession);
-        failJob(box, jobId, key, "创建 HTTP 请求失败");
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(box->mutex);
-        if (box->id != jobId) {
-            ::WinHttpCloseHandle(hRequest);
-            ::WinHttpCloseHandle(hConnect);
-            ::WinHttpCloseHandle(hSession);
-            return;
-        }
-        box->activeRequest = hRequest;
-    }
-
-    auto releaseRequest = [&]() {
-        HINTERNET toClose = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(box->mutex);
-            if (box->activeRequest == hRequest) {
-                toClose = hRequest;
-                box->activeRequest = nullptr;
-            }
-        }
-        if (toClose) {
-            ::WinHttpCloseHandle(toClose);
-        }
-        ::WinHttpCloseHandle(hConnect);
-        ::WinHttpCloseHandle(hSession);
-    };
-
-    std::wstring headers = L"Content-Type: application/json\r\nAccept: text/event-stream\r\n";
-    if (!key.empty()) {
-        headers += L"Authorization: Bearer " + utf8ToWide(key) + L"\r\n";
-    }
-
-    const BOOL sent = ::WinHttpSendRequest(
-        hRequest, headers.c_str(), static_cast<DWORD>(headers.size()),
-        body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char *>(body.data()),
-        static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0);
-    if (!sent || !::WinHttpReceiveResponse(hRequest, nullptr)) {
-        const DWORD err = ::GetLastError();
-        releaseRequest();
-        {
-            std::lock_guard<std::mutex> lock(box->mutex);
-            if (box->id != jobId) {
-                return;
-            }
-        }
-        failJob(box, jobId, key,
-                err == ERROR_WINHTTP_TIMEOUT ? "模型请求超时" : "连接模型服务失败");
-        return;
-    }
-
-    DWORD statusCode = 0;
-    DWORD statusSize = sizeof(statusCode);
-    ::WinHttpQueryHeaders(
-        hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-
-    std::string rawAccum;
-    std::string nonSseBody;
-    std::string lineBuf;
-    char buf[2048];
-    while (true) {
-        DWORD bytesRead = 0;
-        if (!::WinHttpReadData(hRequest, buf, sizeof(buf), &bytesRead)) {
-            break;
-        }
-        if (bytesRead == 0) {
-            break;
-        }
-        lineBuf.append(buf, static_cast<std::size_t>(bytesRead));
-        std::size_t nl = 0;
-        while ((nl = lineBuf.find('\n')) != std::string::npos) {
-            std::string line = lineBuf.substr(0, nl);
-            lineBuf.erase(0, nl + 1);
-            processStreamLine(box, jobId, line, rawAccum, nonSseBody);
-        }
-    }
-    if (!lineBuf.empty()) {
-        processStreamLine(box, jobId, lineBuf, rawAccum, nonSseBody);
-    }
-
-    releaseRequest();
-    {
-        std::lock_guard<std::mutex> lock(box->mutex);
-        if (box->id != jobId) {
-            return;
-        }
-    }
-    finalizeHttpResponse(box, jobId, config, key, userContent, revision,
-                         parseMultiCandidates, static_cast<int>(statusCode), rawAccum, nonSseBody);
-}
-
-#else
 
 void runHttpJob(std::shared_ptr<LlmClient::JobBox> box, std::uint64_t jobId,
                 LlmConfig config, std::string body, std::string userContent,
@@ -1316,8 +1106,6 @@ void runHttpJob(std::shared_ptr<LlmClient::JobBox> box, std::uint64_t jobId,
     finalizeHttpResponse(box, jobId, config, key, userContent, revision,
                          parseMultiCandidates, httpCode, rawAccum, nonSseBody);
 }
-
-#endif
 
 } // namespace
 
@@ -1667,90 +1455,6 @@ FetchModelsResult fetchAvailableModels(const LlmConfig &config) {
     int httpCode = 0;
     std::string responseBody;
 
-#ifdef _WIN32
-    const std::wstring urlW = utf8ToWide(url);
-    URL_COMPONENTS parts{};
-    parts.dwStructSize = sizeof(parts);
-    parts.dwSchemeLength = static_cast<DWORD>(-1);
-    parts.dwHostNameLength = static_cast<DWORD>(-1);
-    parts.dwUrlPathLength = static_cast<DWORD>(-1);
-    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-    if (!::WinHttpCrackUrl(urlW.c_str(), static_cast<DWORD>(urlW.size()), 0, &parts) ||
-        parts.dwHostNameLength == 0) {
-        res.error = "无法解析接口地址";
-        return res;
-    }
-    const std::wstring hostW(parts.lpszHostName, parts.dwHostNameLength);
-    std::wstring pathW = parts.dwUrlPathLength > 0
-                             ? std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength)
-                             : L"/";
-    if (parts.dwExtraInfoLength > 0) {
-        pathW.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-    }
-    const bool isHttps = (parts.nScheme == INTERNET_SCHEME_HTTPS);
-    const DWORD accessType = config.isLoopback()
-        ? WINHTTP_ACCESS_TYPE_NO_PROXY
-        : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-    HINTERNET hSession = ::WinHttpOpen(
-        L"YunType/1.0", accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession && !config.isLoopback()) {
-        hSession = ::WinHttpOpen(
-            L"YunType/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (!hSession) {
-        res.error = "初始化 WinHTTP 失败";
-        return res;
-    }
-    ::WinHttpSetTimeouts(hSession, 8000, 8000, 10000, 15000);
-    HINTERNET hConnect = ::WinHttpConnect(hSession, hostW.c_str(), parts.nPort, 0);
-    if (!hConnect) {
-        ::WinHttpCloseHandle(hSession);
-        res.error = "连接模型服务失败";
-        return res;
-    }
-    HINTERNET hRequest = ::WinHttpOpenRequest(
-        hConnect, L"GET", pathW.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, isHttps ? WINHTTP_FLAG_SECURE : 0);
-    if (!hRequest) {
-        ::WinHttpCloseHandle(hConnect);
-        ::WinHttpCloseHandle(hSession);
-        res.error = "创建 HTTP 请求失败";
-        return res;
-    }
-    std::wstring headers = L"Accept: application/json\r\n";
-    if (!key.empty()) {
-        headers += L"Authorization: Bearer " + utf8ToWide(key) + L"\r\n";
-    }
-    const BOOL sent = ::WinHttpSendRequest(
-        hRequest, headers.c_str(), static_cast<DWORD>(headers.size()),
-        WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    if (!sent || !::WinHttpReceiveResponse(hRequest, nullptr)) {
-        const DWORD err = ::GetLastError();
-        ::WinHttpCloseHandle(hRequest);
-        ::WinHttpCloseHandle(hConnect);
-        ::WinHttpCloseHandle(hSession);
-        res.error = (err == ERROR_WINHTTP_TIMEOUT) ? "获取模型列表超时" : "连接模型服务失败";
-        return res;
-    }
-    DWORD statusCode = 0;
-    DWORD statusSize = sizeof(statusCode);
-    ::WinHttpQueryHeaders(
-        hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-    httpCode = static_cast<int>(statusCode);
-    char buf[4096];
-    while (responseBody.size() < (4U << 20)) {
-        DWORD bytesRead = 0;
-        if (!::WinHttpReadData(hRequest, buf, sizeof(buf), &bytesRead) || bytesRead == 0) {
-            break;
-        }
-        responseBody.append(buf, static_cast<std::size_t>(bytesRead));
-    }
-    ::WinHttpCloseHandle(hRequest);
-    ::WinHttpCloseHandle(hConnect);
-    ::WinHttpCloseHandle(hSession);
-#else
     std::string curlCfg;
     curlCfg += "url = " + curlQuote(url) + "\n";
     curlCfg += "request = \"GET\"\n";
@@ -1827,7 +1531,6 @@ FetchModelsResult fetchAvailableModels(const LlmConfig &config) {
     } else {
         responseBody = std::move(rawOut);
     }
-#endif
 
     if (httpCode >= 400 || httpCode == 0) {
         std::string err = extractJsonError(responseBody);

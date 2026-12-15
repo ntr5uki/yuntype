@@ -1,0 +1,36 @@
+name: Draft Linux release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: yuntype-arch-x86_64
+          path: dist
+
+      - name: Check the release files and create a draft
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          package="fcitx5-yuntype-${GITHUB_REF_NAME#v}-1-x86_64.pkg.tar.zst"
+          sha256sum --check "$package.sha256"
+          gh release create "$GITHUB_REF_NAME" "$package" "$package.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
+            --title "YunType $GITHUB_REF_NAME"

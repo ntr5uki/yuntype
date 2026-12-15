@@ -17,24 +17,16 @@
 #include <unordered_set>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <process.h>
-#include <windows.h>
-#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 #include "llm_client.h"
 #include "utf8_util.h"
 
 namespace yuntype {
 
-/// Cross-platform surrounding-text snapshot (UTF-8 text + UTF-8 byte offsets [start, end]).
+/// Surrounding-text snapshot (UTF-8 text + UTF-8 byte offsets [start, end]).
 struct SurroundingSnapshot {
     std::string text;
     std::size_t start = 0;
@@ -718,29 +710,6 @@ public:
             }
         }
         const std::string data = serializeJson(sentThrough);
-#ifdef _WIN32
-        const std::string tmpUtf8 = path + ".tmp." + std::to_string(::_getpid());
-        const std::filesystem::path tmpPath = utf8ToFsPath(tmpUtf8);
-        {
-            std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-            if (!out) {
-                return false;
-            }
-            out.write(data.data(), static_cast<std::streamsize>(data.size()));
-            out.flush();
-            if (!out.good()) {
-                out.close();
-                std::filesystem::remove(tmpPath, ec);
-                return false;
-            }
-        }
-        if (!::MoveFileExW(tmpPath.c_str(), target.c_str(),
-                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            std::filesystem::remove(tmpPath, ec);
-            return false;
-        }
-        return true;
-#else
         const std::string tmp = path + ".tmp." + std::to_string(::getpid());
         int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) {
@@ -769,7 +738,6 @@ public:
             return false;
         }
         return true;
-#endif
     }
 
     bool loadFromFile(const std::string &path) {

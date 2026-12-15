@@ -142,7 +142,7 @@ int main() {
     CHECK(extractReplaceablePinyinSuffix("git commit -m \"xiugai bug") == "xiugai bug");
     CHECK(extractReplaceablePinyinSuffix("12345").empty());
 
-    // 3. Cross-platform SentenceHistory with SurroundingSnapshot + ShadowDraft + persistence
+    // 3. SentenceHistory with SurroundingSnapshot + ShadowDraft + persistence
     {
         SentenceHistory hist;
         std::optional<SentenceHistory::Draft> draft;
