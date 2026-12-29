@@ -136,11 +136,168 @@ int main() {
         CHECK(utf8ByteOffsetForChars(s, 2) == 6);
     }
 
-    // 2. Pinyin suffix extraction
+    // 2. Pinyin suffix extraction & routing markers
     CHECK(extractReplaceablePinyinSuffix("nihao") == "nihao");
     CHECK(extractReplaceablePinyinSuffix("今天，ni mingtian jian") == "ni mingtian jian");
     CHECK(extractReplaceablePinyinSuffix("git commit -m \"xiugai bug") == "xiugai bug");
     CHECK(extractReplaceablePinyinSuffix("12345").empty());
+    {
+        auto p = parseRoute(",,zhonghuarenmin");
+        CHECK(p.mode == RouteMode::ForceLocal && p.query == "zhonghuarenmin");
+        p = parseRoute(",, zhonghuarenmin");
+        CHECK(p.mode == RouteMode::ForceLocal && p.query == "zhonghuarenmin");
+        p = parseRoute("zhonghuarenmin,,");
+        CHECK(p.mode == RouteMode::ForceLocal && p.query == "zhonghuarenmin");
+        p = parseRoute("zhonghuarenmin ,, ");
+        CHECK(p.mode == RouteMode::ForceLocal && p.query == "zhonghuarenmin");
+        p = parseRoute(";;qiming");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query == "qiming");
+        p = parseRoute(";; qiming");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query == "qiming");
+        p = parseRoute("qiming;;");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query == "qiming");
+        p = parseRoute("qiming ;; ");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query == "qiming");
+        p = parseRoute(";;");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query.empty());
+        p = parseRoute(",,   ");
+        CHECK(p.mode == RouteMode::ForceLocal && p.query.empty());
+        p = parseRoute("wo zai ");
+        CHECK(p.mode == RouteMode::Auto && p.query == "wo zai ");
+
+        // Longer marker matches before shorter overlapping marker
+        const RoutingMarkers overlap{";", ";;"};
+        p = parseRoute(";;qiming", overlap);
+        CHECK(p.mode == RouteMode::ForceCloud && p.query == "qiming");
+        p = parseRoute(";qiming", overlap);
+        CHECK(p.mode == RouteMode::ForceLocal && p.query == "qiming");
+
+        // Disabled markers
+        const RoutingMarkers disabled{"", ""};
+        p = parseRoute(";;qiming", disabled);
+        CHECK(p.mode == RouteMode::Auto && p.query == ";;qiming");
+
+        // Marker-aware in-place suffix extraction
+        CHECK(extractReplaceablePinyinSuffix("hello ;;qiming") == ";;qiming");
+        CHECK(extractReplaceablePinyinSuffix("hello ;; qiming") == ";; qiming");
+        CHECK(extractReplaceablePinyinSuffix("hello ,,zhonghua") == ",,zhonghua");
+        CHECK(extractReplaceablePinyinSuffix("wo zai ;;") == "wo zai ;;");
+        CHECK(extractReplaceablePinyinSuffix("wo zai ;; ") == "wo zai ;; ");
+        CHECK(extractReplaceablePinyinSuffix("今天，;;qiming") == ";;qiming");
+        CHECK(extractReplaceablePinyinSuffix("今天，zhonghua,,") == "zhonghua,,");
+        CHECK(extractReplaceablePinyinSuffix("git commit -m \"hello ;;qiming") == ";;qiming");
+        CHECK(extractReplaceablePinyinSuffix("你好 ;;").empty());
+        CHECK(extractReplaceablePinyinSuffix("12345;;").empty());
+        CHECK(extractReplaceablePinyinSuffix("a;;b") == "a;;b");
+
+        // Explicit pairs are independent of surrounding digits, words and punctuation.
+        CHECK(extractReplaceablePinyinSuffix("8,,nihao,,") == ",,nihao,,");
+        CHECK(extractReplaceablePinyinSuffix("abc;;nihao;;") == ";;nihao;;");
+        CHECK(extractReplaceablePinyinSuffix("8,,nihao,,9,,shijie,,") == ",,shijie,,");
+        CHECK(extractReplaceablePinyinSuffix("8,,nihao,,", disabled) == "8,,nihao,,");
+        CHECK(extractReplaceablePinyinSuffix("8,,nihao") == "8,,nihao");
+        CHECK(extractReplaceablePinyinSuffix("8,,123,,").empty());
+
+        // Custom boundary-char markers do not break URLs
+        const RoutingMarkers slashMarkers{"", "//"};
+        CHECK(extractReplaceablePinyinSuffix("//qiming", slashMarkers) == "//qiming");
+        CHECK(extractReplaceablePinyinSuffix("hello //qiming", slashMarkers) == "//qiming");
+        CHECK(extractReplaceablePinyinSuffix("qiming//", slashMarkers) == "qiming//");
+        CHECK(extractReplaceablePinyinSuffix("https://example", slashMarkers) == "example");
+
+        // Paired markers in parseRoute (including mixed Chinese/English selections)
+        p = parseRoute(";;wo zai;;");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query == "wo zai");
+        p = parseRoute(";; wo zai ;;");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query == "wo zai");
+        p = parseRoute(",, zhong hua ,,");
+        CHECK(p.mode == RouteMode::ForceLocal && p.query == "zhong hua");
+        p = parseRoute(";;;;");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query.empty());
+        p = parseRoute(";;今天 ni hao;;");
+        CHECK(p.mode == RouteMode::ForceCloud && p.query == "今天 ni hao");
+
+        // Bidirectional around-cursor extraction
+        auto r = extractReplaceablePinyinAroundCursor("ni mingtian", " you shijian ma");
+        CHECK(r.text == "ni mingtian you shijian ma" && r.beforeBytes == 11 && r.afterBytes == 15);
+        r = extractReplaceablePinyinAroundCursor(";;", "wo zai");
+        CHECK(r.text == ";;wo zai" && r.beforeBytes == 2 && r.afterBytes == 6);
+        r = extractReplaceablePinyinAroundCursor(";; ", "wo zai");
+        CHECK(r.text == ";; wo zai" && r.beforeBytes == 3 && r.afterBytes == 6);
+        r = extractReplaceablePinyinAroundCursor("hello ;;", "wo zai");
+        CHECK(r.text == ";;wo zai" && r.beforeBytes == 2 && r.afterBytes == 6);
+        r = extractReplaceablePinyinAroundCursor("", ";;wo zai");
+        CHECK(r.text == ";;wo zai" && r.beforeBytes == 0 && r.afterBytes == 8);
+        r = extractReplaceablePinyinAroundCursor("你好 ", ";;wo zai");
+        CHECK(r.text == ";;wo zai" && r.beforeBytes == 0 && r.afterBytes == 8);
+        r = extractReplaceablePinyinAroundCursor("hello ", ";;wo zai");
+        CHECK(r.text == ";;wo zai" && r.beforeBytes == 0 && r.afterBytes == 8);
+        r = extractReplaceablePinyinAroundCursor(";", ";wo zai");
+        CHECK(r.text == ";;wo zai" && r.beforeBytes == 1 && r.afterBytes == 7);
+        r = extractReplaceablePinyinAroundCursor("wo zai;", "; world");
+        CHECK(r.text == "wo zai;;" && r.beforeBytes == 7 && r.afterBytes == 1);
+        r = extractReplaceablePinyinAroundCursor("hello ;;wo", " zai;; world");
+        CHECK(r.text == ";;wo zai;;" && r.beforeBytes == 4 && r.afterBytes == 6);
+        r = extractReplaceablePinyinAroundCursor("hello ", ";;wo zai;; world");
+        CHECK(r.text == ";;wo zai;;" && r.beforeBytes == 0 && r.afterBytes == 10);
+        r = extractReplaceablePinyinAroundCursor("hello ;;wo zai;;", " world");
+        CHECK(r.text == ";;wo zai;;" && r.beforeBytes == 10 && r.afterBytes == 0);
+        r = extractReplaceablePinyinAroundCursor("hello ;;", "wo zai;; world");
+        CHECK(r.text == ";;wo zai;;" && r.beforeBytes == 2 && r.afterBytes == 8);
+        r = extractReplaceablePinyinAroundCursor("wo zai", ",,");
+        CHECK(r.text == "wo zai,," && r.beforeBytes == 6 && r.afterBytes == 2);
+        r = extractReplaceablePinyinAroundCursor("wo zai ", ",, world");
+        CHECK(r.text == "wo zai ,," && r.beforeBytes == 7 && r.afterBytes == 2);
+        r = extractReplaceablePinyinAroundCursor("ni hao", " ;;qiming");
+        CHECK(r.text == "ni hao" && r.beforeBytes == 6 && r.afterBytes == 0);
+        r = extractReplaceablePinyinAroundCursor("今天ni", " hao明天");
+        CHECK(r.text == "ni hao" && r.beforeBytes == 2 && r.afterBytes == 4);
+        r = extractReplaceablePinyinAroundCursor("git commit -m \"xiugai", " bug\"");
+        CHECK(r.text == "xiugai bug" && r.beforeBytes == 6 && r.afterBytes == 4);
+        r = extractReplaceablePinyinAroundCursor("ni", " hao (note)");
+        CHECK(r.text == "ni hao" && r.beforeBytes == 2 && r.afterBytes == 4);
+
+        // Every split, including inside either marker, must erase exactly the pair.
+        const auto checkPair = [](std::string prefix, std::string pair, std::string suffix,
+                                  RoutingMarkers markers, RouteMode mode, std::string_view query) {
+            const auto text = prefix + pair + suffix;
+            for (std::size_t i = 0; i <= pair.size(); ++i) {
+                const auto cursor = prefix.size() + i;
+                const auto range = extractReplaceablePinyinAroundCursor(
+                    std::string_view(text).substr(0, cursor), std::string_view(text).substr(cursor),
+                    markers);
+                CHECK(range.text == pair);
+                CHECK(range.beforeBytes == i && range.afterBytes == pair.size() - i);
+                const auto route = parseRoute(range.text, markers);
+                CHECK(route.mode == mode && route.query == query);
+            }
+        };
+        checkPair("8", ",,nihao,,", "", {}, RouteMode::ForceLocal, "nihao");
+        checkPair("abc", ";;nihao;;", "xyz", {}, RouteMode::ForceCloud, "nihao");
+        checkPair("价格123", ";;yuan;;", "。", {}, RouteMode::ForceCloud, "yuan");
+        checkPair("8", ",,nihao,,", "9,,shijie,,", {}, RouteMode::ForceLocal, "nihao");
+        checkPair("8,,nihao,,9", ",,shijie,,", "", {}, RouteMode::ForceLocal, "shijie");
+        checkPair("abc!", "// ni hao //", "xyz", slashMarkers, RouteMode::ForceCloud, "ni hao");
+        checkPair("abc,,wo,,!", ";;nihao;;", "xyz", {}, RouteMode::ForceCloud, "nihao");
+        checkPair("8", ";;nihao;;", "9", overlap, RouteMode::ForceCloud, "nihao");
+        checkPair("8", ",,nihao,,", "!", {";;", ",,"}, RouteMode::ForceCloud, "nihao");
+        // Ordinary text outside a pair must not pull that pair back into the replacement.
+        CHECK(extractReplaceablePinyinSuffix("8,,nihao,,abc") == "abc");
+        r = extractReplaceablePinyinAroundCursor("8,,nihao,,ab", "cd;;shijie;;");
+        CHECK(r.text == "abcd" && r.beforeBytes == 2 && r.afterBytes == 2);
+        CHECK(extractReplaceablePinyinAroundCursor("8,,nihao,,1", "2,,shijie,,").empty());
+        CHECK(extractReplaceablePinyinAroundCursor("abc;;", ";;xyz").empty());
+        CHECK(extractReplaceablePinyinSuffix("abc;;ni\nhao;;") == "hao;;");
+        CHECK(extractReplaceablePinyinSuffix("abc;;ni中hao;;") == "hao;;");
+
+        // Draft-box protection: do not swallow existing text after cursor without marker or left
+        // alpha
+        CHECK(extractReplaceablePinyinAroundCursor("", "hello world").empty());
+        CHECK(extractReplaceablePinyinAroundCursor("你好", "world").empty());
+        CHECK(extractReplaceablePinyinAroundCursor("你好 ", "world").empty());
+        CHECK(extractReplaceablePinyinAroundCursor("git commit -m \"", "hello").empty());
+        CHECK(extractReplaceablePinyinAroundCursor(";;", ";;").empty());
+    }
 
     // 3. SentenceHistory with SurroundingSnapshot + ShadowDraft + persistence
     {

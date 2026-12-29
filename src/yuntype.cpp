@@ -33,16 +33,32 @@ constexpr std::size_t kMaxAsciiTrackBytes = 512;
 
 constexpr std::size_t kMaxReferenceChars = 2000;
 
-void clearReferenceHint(fcitx::InputContext *ic, YunTypeState *state) {
-    if (state->referenceHint_.empty()) {
+void clearStatusHint(fcitx::InputContext *ic, YunTypeState *state) {
+    if (state->statusHint_.empty()) {
         return;
     }
     auto &panel = ic->inputPanel();
-    if (panel.auxDown().toString() == state->referenceHint_) {
+    if (panel.auxDown().toString() == state->statusHint_) {
         panel.setAuxDown(fcitx::Text());
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }
-    state->referenceHint_.clear();
+    state->statusHint_.clear();
+}
+
+void insertAppAscii(YunTypeState *state, std::string_view text) {
+    if (text.empty()) {
+        return;
+    }
+    if (state->appAsciiCursor_ > state->appAscii_.size()) {
+        state->appAsciiCursor_ = state->appAscii_.size();
+    }
+    state->appAscii_.insert(state->appAsciiCursor_, text);
+    state->appAsciiCursor_ += text.size();
+    if (state->appAscii_.size() > kMaxAsciiTrackBytes) {
+        const std::size_t drop = state->appAscii_.size() - kMaxAsciiTrackBytes;
+        state->appAscii_.erase(0, drop);
+        state->appAsciiCursor_ = state->appAsciiCursor_ > drop ? state->appAsciiCursor_ - drop : 0;
+    }
 }
 
 uint64_t persistIdleDelayUsec(int configSeconds) {
@@ -147,12 +163,13 @@ std::optional<std::string> selectedSurroundingAscii(fcitx::InputContext *ic) {
     return sel;
 }
 
-std::optional<std::string> precedingSurroundingAscii(fcitx::InputContext *ic) {
+std::optional<yuntype::ReplaceablePinyinRange>
+surroundingAroundCursor(fcitx::InputContext *ic, const yuntype::RoutingMarkers &markers) {
     if (!ic || !ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) {
         return std::nullopt;
     }
     const auto &s = ic->surroundingText();
-    if (!s.isValid() || s.cursor() != s.anchor() || s.cursor() == 0) {
+    if (!s.isValid() || s.cursor() != s.anchor()) {
         return std::nullopt;
     }
     const auto &text = s.text();
@@ -161,8 +178,8 @@ std::optional<std::string> precedingSurroundingAscii(fcitx::InputContext *ic) {
         return std::nullopt;
     }
     const std::size_t cursorByte =
-        fcitx::utf8::ncharByteLength(text.begin(), s.cursor());
-    if (cursorByte == 0 || cursorByte > text.size()) {
+        s.cursor() == 0 ? 0 : fcitx::utf8::ncharByteLength(text.begin(), s.cursor());
+    if (cursorByte > text.size()) {
         return std::nullopt;
     }
     std::string_view before(text.data(), cursorByte);
@@ -173,11 +190,21 @@ std::optional<std::string> precedingSurroundingAscii(fcitx::InputContext *ic) {
             before.remove_prefix(1);
         }
     }
-    std::string suffix = extractReplaceablePinyinSuffix(before);
-    if (suffix.empty()) {
+    std::string_view after(text.data() + cursorByte, text.size() - cursorByte);
+    if (after.size() > kMaxAsciiTrackBytes) {
+        after = after.substr(0, kMaxAsciiTrackBytes);
+        while (!after.empty() && (static_cast<unsigned char>(after.back()) & 0xC0) == 0x80) {
+            after.remove_suffix(1);
+        }
+        if (!after.empty() && (static_cast<unsigned char>(after.back()) & 0x80) != 0) {
+            after.remove_suffix(1);
+        }
+    }
+    auto range = yuntype::extractReplaceablePinyinAroundCursor(before, after, markers);
+    if (range.empty()) {
         return std::nullopt;
     }
-    return suffix;
+    return range;
 }
 
 bool surroundingEndsWithNonAscii(fcitx::InputContext *ic) {
@@ -235,8 +262,9 @@ fcitx::KeyList candidateSelectionKeys(int pageSize) {
 
 } // namespace
 
-std::string extractReplaceablePinyinSuffix(std::string_view buffer) {
-    return yuntype::extractReplaceablePinyinSuffix(buffer);
+std::string extractReplaceablePinyinSuffix(std::string_view buffer,
+                                           yuntype::RoutingMarkers markers) {
+    return yuntype::extractReplaceablePinyinSuffix(buffer, markers);
 }
 
 class YunTypeAddon::DbusControl : public fcitx::dbus::ObjectVTable<DbusControl> {
@@ -538,19 +566,20 @@ bool YunTypeAddon::resetFromOwnKeys(fcitx::InputContext *ic) const {
            fcitx::now(CLOCK_MONOTONIC) - ownKeysAtUsec_ < kOwnKeysResetUsec;
 }
 
-void YunTypeAddon::erasePrecedingText(fcitx::InputContext *ic, std::size_t count,
-                                          bool useSurroundingDelete) {
-    if (!ic || count == 0) {
+void YunTypeAddon::eraseAroundCursor(fcitx::InputContext *ic, std::size_t beforeCount,
+                                     std::size_t afterCount, bool useSurroundingDelete) {
+    if (!ic || (beforeCount == 0 && afterCount == 0)) {
         return;
     }
     if (useSurroundingDelete) {
         ownKeysIc_ = ic->watch();
         ownKeysAtUsec_ = fcitx::now(CLOCK_MONOTONIC);
-        ic->deleteSurroundingText(-static_cast<int>(count),
-                                  static_cast<unsigned int>(count));
+        ic->deleteSurroundingText(-static_cast<int>(beforeCount),
+                                  static_cast<unsigned int>(beforeCount + afterCount));
         return;
     }
-    sendAppKeys(ic, FcitxKey_BackSpace, count);
+    sendAppKeys(ic, FcitxKey_Delete, afterCount);
+    sendAppKeys(ic, FcitxKey_BackSpace, beforeCount);
 }
 
 void YunTypeAddon::sendAppKeys(fcitx::InputContext *ic, fcitx::KeySym sym, std::size_t count) {
@@ -616,14 +645,14 @@ void YunTypeAddon::onPreKeyEvent(fcitx::KeyEvent &event) {
     const fcitx::Key key = event.key();
     const bool pressed = !event.isRelease() && !event.rawKey().states().test(fcitx::KeyState::Repeat);
     if (pressed) {
-        clearReferenceHint(ic, state);
+        clearStatusHint(ic, state);
     }
     const bool trigger = config_.triggerKey->sym() != FcitxKey_None && key.check(*config_.triggerKey);
     static const fcitx::Key readKey("Alt+R");
     if (key.check(readKey) && !trigger) {
         if (pressed) {
-            state->referenceHint_ = addSelection(ic).second;
-            ic->inputPanel().setAuxDown(fcitx::Text(state->referenceHint_));
+            state->statusHint_ = addSelection(ic).second;
+            ic->inputPanel().setAuxDown(fcitx::Text(state->statusHint_));
             ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
         }
         event.filterAndAccept();
@@ -718,7 +747,7 @@ void YunTypeAddon::onPostKeyEvent(fcitx::KeyEvent &event) {
             sym != FcitxKey_Control_L && sym != FcitxKey_Control_R &&
             sym != FcitxKey_Alt_L && sym != FcitxKey_Alt_R &&
             sym != FcitxKey_Super_L && sym != FcitxKey_Super_R) {
-            state->appAscii_.clear();
+            state->clearAppAscii();
             state->shadowDraft_.reset();
         }
         return;
@@ -730,36 +759,48 @@ void YunTypeAddon::onPostKeyEvent(fcitx::KeyEvent &event) {
 
     if (sym >= 0x20 && sym <= 0x7E) {
         const char ch = static_cast<char>(sym);
-        state->appAscii_.push_back(ch);
-        if (state->appAscii_.size() > kMaxAsciiTrackBytes) {
-            state->appAscii_.erase(0, state->appAscii_.size() - kMaxAsciiTrackBytes);
-        }
+        insertAppAscii(state, std::string_view(&ch, 1));
         if (trackShadow &&
             history_.shadowInsertAscii(state->shadowDraft_, std::string_view(&ch, 1),
                                        ++historyRevision_, now, shadowTimeout)) {
             onHistoryMutated();
         }
     } else if (sym == FcitxKey_BackSpace) {
-        if (!state->appAscii_.empty()) {
-            state->appAscii_.pop_back();
+        if (state->appAsciiCursor_ > 0 && state->appAsciiCursor_ <= state->appAscii_.size()) {
+            state->appAscii_.erase(state->appAsciiCursor_ - 1, 1);
+            --state->appAsciiCursor_;
+        } else {
+            state->clearAppAscii();
         }
         if (trackShadow &&
             history_.shadowBackspace(state->shadowDraft_, ++historyRevision_, now, shadowTimeout)) {
             onHistoryMutated();
         }
     } else if (sym == FcitxKey_Delete || sym == FcitxKey_KP_Delete) {
-        state->appAscii_.clear();
+        if (state->appAsciiCursor_ < state->appAscii_.size()) {
+            state->appAscii_.erase(state->appAsciiCursor_, 1);
+        } else {
+            state->clearAppAscii();
+        }
         if (trackShadow &&
             history_.shadowDelete(state->shadowDraft_, ++historyRevision_, now, shadowTimeout)) {
             onHistoryMutated();
         }
     } else if (sym == FcitxKey_Left) {
-        state->appAscii_.clear();
+        if (state->appAsciiCursor_ > 0) {
+            --state->appAsciiCursor_;
+        } else {
+            state->clearAppAscii();
+        }
         if (trackShadow) {
             history_.shadowMoveLeft(state->shadowDraft_, now, shadowTimeout);
         }
     } else if (sym == FcitxKey_Right) {
-        state->appAscii_.clear();
+        if (state->appAsciiCursor_ < state->appAscii_.size()) {
+            ++state->appAsciiCursor_;
+        } else {
+            state->clearAppAscii();
+        }
         if (trackShadow) {
             history_.shadowMoveRight(state->shadowDraft_, now, shadowTimeout);
         }
@@ -768,7 +809,7 @@ void YunTypeAddon::onPostKeyEvent(fcitx::KeyEvent &event) {
                sym == FcitxKey_Home || sym == FcitxKey_End ||
                sym == FcitxKey_Page_Up || sym == FcitxKey_Page_Down ||
                sym == FcitxKey_Tab || sym == FcitxKey_Escape) {
-        state->appAscii_.clear();
+        state->clearAppAscii();
         state->shadowDraft_.reset();
     }
 }
@@ -786,10 +827,7 @@ void YunTypeAddon::onCommitString(fcitx::CommitStringEvent &event) {
     const std::string &text = event.text();
     if (isAllAsciiGraphicOrSpace(text)) {
         // User pressed Enter in a Chinese IME to commit raw ASCII pinyin into the app/terminal
-        state->appAscii_ += text;
-        if (state->appAscii_.size() > kMaxAsciiTrackBytes) {
-            state->appAscii_.erase(0, state->appAscii_.size() - kMaxAsciiTrackBytes);
-        }
+        insertAppAscii(state, text);
         if (*config_.historyEnabled && isTranslatable(ic) && state->shadowDraft_) {
             if (history_.shadowInsertAscii(state->shadowDraft_, text, ++historyRevision_,
                                            fcitx::now(CLOCK_MONOTONIC), shadowTimeoutUsec())) {
@@ -797,7 +835,7 @@ void YunTypeAddon::onCommitString(fcitx::CommitStringEvent &event) {
             }
         }
     } else {
-        state->appAscii_.clear();
+        state->clearAppAscii();
         if (*config_.historyEnabled && isTranslatable(ic) && !text.empty()) {
             history_.recordCommit(state->historyDraft_, state->shadowDraft_, *ic, text, nullptr,
                                   ++historyRevision_, fcitx::now(CLOCK_MONOTONIC),
@@ -829,11 +867,11 @@ void YunTypeAddon::onFocusOut(fcitx::FocusOutEvent &event) {
         return;
     }
     auto *state = ic->propertyFor(&factory_);
-    clearReferenceHint(ic, state);
+    clearStatusHint(ic, state);
     if (state->local_) {
         finishLocalInput(ic, state, true);
     }
-    state->appAscii_.clear();
+    state->clearAppAscii();
     state->imePreeditAscii_.clear();
     state->shadowDraft_.reset();
     if (state->historyDraft_) {
@@ -864,11 +902,11 @@ void YunTypeAddon::onReset(fcitx::ResetEvent &event) {
     if (resetFromOwnKeys(ic)) {
         return;
     }
-    clearReferenceHint(ic, state);
+    clearStatusHint(ic, state);
     if (state->local_) {
         finishLocalInput(ic, state, true);
     }
-    state->appAscii_.clear();
+    state->clearAppAscii();
     state->imePreeditAscii_.clear();
     state->shadowDraft_.reset();
     if (state->hasActiveWork()) {
@@ -888,10 +926,30 @@ void YunTypeAddon::onReset(fcitx::ResetEvent &event) {
 }
 
 bool YunTypeAddon::startLocalInput(fcitx::InputContext *ic, YunTypeState *state,
-                                   const std::string &query, PinyinSource source,
-                                   bool surroundingDelete) {
+                                   const std::string &query, const std::string &rawOriginal,
+                                   PinyinSource source, bool forceLocal, bool surroundingDelete,
+                                   std::size_t beforeChars, std::size_t afterChars,
+                                   const char **fallbackReason, bool *alreadyErased) {
+    if (fallbackReason) {
+        *fallbackReason = nullptr;
+    }
+    if (alreadyErased) {
+        *alreadyErased = false;
+    }
+    const auto fail = [&](const char *reason) {
+        if (forceLocal && fallbackReason) {
+            *fallbackReason = reason;
+        }
+        return false;
+    };
     const auto &configured = *config_.shortInputMethod;
-    if (!pendingReferences_.empty() || configured.empty() || !state->queue_.empty() || !ic->hasFocus()) {
+    if (!ic->hasFocus()) {
+        return false;
+    }
+    if (!state->queue_.empty()) {
+        return fail("云打任务进行中，已转云打排队");
+    }
+    if (!forceLocal && (!pendingReferences_.empty() || configured.empty())) {
         return false;
     }
     std::string letters;
@@ -900,21 +958,23 @@ bool YunTypeAddon::startLocalInput(fcitx::InputContext *ic, YunTypeState *state,
             continue;
         }
         if (ch < 'a' || ch > 'z') {
-            return false;
+            return fail("本地拼音仅支持小写字母，已转云打");
         }
         letters += ch;
-        if (letters.size() > static_cast<size_t>(*config_.localPinyinLength)) {
+        if (!forceLocal && letters.size() > static_cast<size_t>(*config_.localPinyinLength)) {
             return false;
         }
     }
     if (letters.empty()) {
-        return false;
+        return fail("未检测到可交给本地拼音的字母，已转云打");
     }
     auto &manager = instance_->inputMethodManager();
     const auto &group = manager.currentGroup();
     const auto &items = group.inputMethodList();
     const std::string previous = instance_->inputMethod(ic);
-    const auto &wanted = configured == "@group" ? group.defaultInputMethod() : configured;
+    const std::string effectiveTarget =
+        (configured.empty() && forceLocal) ? std::string("@group") : configured;
+    const auto &wanted = effectiveTarget == "@group" ? group.defaultInputMethod() : effectiveTarget;
     const auto candidateEngine = [&](const fcitx::InputMethodGroupItem &item) {
         const auto *entry = manager.entry(item.name());
         return entry && !entry->isKeyboard();
@@ -922,19 +982,20 @@ bool YunTypeAddon::startLocalInput(fcitx::InputContext *ic, YunTypeState *state,
     auto target = std::find_if(items.begin(), items.end(), [&](const auto &item) {
         return item.name() == wanted && candidateEngine(item);
     });
-    if (target == items.end() && configured == "@group") {
+    if (target == items.end() && effectiveTarget == "@group") {
         target = std::find_if(items.begin(), items.end(), candidateEngine);
     }
     if (target == items.end() || previous.empty()) {
-        return false;
+        return fail("当前输入法组无可用本地拼音，已转云打");
     }
     const std::string name = target->name();
     auto *engine = instance_->inputMethodEngine(name);
     if (!engine) {
-        return false;
+        return fail("当前输入法组无可用本地拼音，已转云打");
     }
-    if (source == PinyinSource::Preedit && previous == name && letters == query && hasLocalPreedit(ic)) {
-        state->local_ = LocalComposition{query, previous, name, source};
+    if (source == PinyinSource::Preedit && previous == name && letters == query &&
+        rawOriginal == query && hasLocalPreedit(ic)) {
+        state->local_ = LocalComposition{rawOriginal, previous, name, source};
         return true;
     }
     if (source == PinyinSource::Preedit) {
@@ -943,17 +1004,23 @@ bool YunTypeAddon::startLocalInput(fcitx::InputContext *ic, YunTypeState *state,
             fcitx::InputContextEvent reset(ic, fcitx::EventType::InputContextReset);
             old->reset(*instance_->inputMethodEntry(ic), reset);
         }
+        if (alreadyErased) {
+            *alreadyErased = true;
+        }
     }
     instance_->setCurrentInputMethod(ic, name, true);
     if (instance_->inputMethod(ic) != name) {
-        return false;
+        return fail("无法切换至本地拼音，已转云打");
     }
     if (source == PinyinSource::BeforeCursor) {
-        erasePrecedingText(ic, query.size(), surroundingDelete);
+        eraseAroundCursor(ic, beforeChars, afterChars, surroundingDelete);
+        if (alreadyErased) {
+            *alreadyErased = true;
+        }
     } else if (source == PinyinSource::Draft) {
         updatePreedit(ic, state);
     }
-    state->local_ = LocalComposition{query, previous, name, source};
+    state->local_ = LocalComposition{rawOriginal, previous, name, source};
     const auto *entry = instance_->inputMethodEntry(ic);
     for (size_t i = 0; i < letters.size(); ++i) {
         // Deliver only the letters to the active engine, never to the application.
@@ -966,6 +1033,16 @@ bool YunTypeAddon::startLocalInput(fcitx::InputContext *ic, YunTypeState *state,
             return true;
         }
         if (!press.accepted()) {
+            if (forceLocal && i == 0 && !state->local_->committed) {
+                // Engine is in direct/ASCII mode and declined the first key: fall back to cloud.
+                state->local_.reset();
+                state->localCheck_.reset();
+                state->imePreeditAscii_.clear();
+                if (instance_->inputMethod(ic) == name) {
+                    instance_->setCurrentInputMethod(ic, previous, true);
+                }
+                return fail("本地拼音未处于中文输入状态，已转云打");
+            }
             // An engine in direct/ASCII mode may decline composition. Keep the input.
             if (state->local_->committed) {
                 ic->commitString(letters.substr(i));
@@ -976,6 +1053,46 @@ bool YunTypeAddon::startLocalInput(fcitx::InputContext *ic, YunTypeState *state,
     }
     checkLocalInput(ic);
     return true;
+}
+
+void YunTypeAddon::dispatchInput(fcitx::InputContext *ic, YunTypeState *state, std::string raw,
+                                 PinyinSource source, bool useSurroundingDelete,
+                                 std::size_t beforeChars, std::size_t afterChars) {
+    if (source == PinyinSource::BeforeCursor && beforeChars == 0 && afterChars == 0) {
+        beforeChars = fcitx::utf8::length(raw);
+    }
+    const auto parsed = yuntype::parseRoute(raw, routingMarkers());
+    const yuntype::RouteMode mode =
+        yuntype::hasAsciiAlpha(parsed.query) ? parsed.mode : yuntype::RouteMode::Auto;
+    std::string query = (mode == yuntype::RouteMode::Auto) ? raw : parsed.query;
+
+    bool alreadyErased = false;
+    if (mode != yuntype::RouteMode::ForceCloud) {
+        const bool forceLocal = (mode == yuntype::RouteMode::ForceLocal);
+        const char *fallbackReason = nullptr;
+        if (startLocalInput(ic, state, query, raw, source, forceLocal, useSurroundingDelete,
+                            beforeChars, afterChars, &fallbackReason, &alreadyErased)) {
+            return;
+        }
+        if (forceLocal && fallbackReason) {
+            state->statusHint_ = fallbackReason;
+        }
+    }
+
+    if (source == PinyinSource::Preedit && !alreadyErased) {
+        if (auto *engine = instance_->inputMethodEngine(ic)) {
+            if (const auto *entry = instance_->inputMethodEntry(ic)) {
+                fcitx::InputContextEvent resetEv(ic, fcitx::EventType::InputContextReset);
+                engine->reset(*entry, resetEv);
+            }
+        }
+    } else if (source == PinyinSource::BeforeCursor && !alreadyErased) {
+        eraseAroundCursor(ic, beforeChars, afterChars, useSurroundingDelete);
+    }
+
+    const bool erasedFromApp =
+        (source == PinyinSource::BeforeCursor || source == PinyinSource::Preedit);
+    submitSentence(ic, state, std::move(query), std::move(raw), erasedFromApp);
 }
 
 void YunTypeAddon::scheduleLocalCheck(fcitx::InputContext *ic, YunTypeState *state) {
@@ -1053,13 +1170,11 @@ void YunTypeAddon::handleTriggerKey(fcitx::InputContext *ic, YunTypeState *state
             state->draftActive_ = false;
             updatePreedit(ic, state);
         } else {
-            std::string query = std::move(state->draft_);
+            std::string raw = std::move(state->draft_);
             state->draft_.clear();
             state->draftCursor_ = 0;
             state->draftActive_ = false;
-            if (!startLocalInput(ic, state, query, PinyinSource::Draft)) {
-                submitSentence(ic, state, std::move(query), false);
-            }
+            dispatchInput(ic, state, std::move(raw), PinyinSource::Draft);
         }
         return;
     }
@@ -1067,87 +1182,111 @@ void YunTypeAddon::handleTriggerKey(fcitx::InputContext *ic, YunTypeState *state
     if (*config_.replaceTypedPinyin) {
         // 2. If GUI app reports an active SurroundingText selection with ASCII letters
         if (auto selected = selectedSurroundingAscii(ic)) {
-            state->appAscii_.clear();
+            state->clearAppAscii();
             state->imePreeditAscii_.clear();
-            if (startLocalInput(ic, state, *selected, PinyinSource::Selection)) {
-                return;
-            }
-            submitSentence(ic, state, std::move(*selected), false);
+            dispatchInput(ic, state, std::move(*selected), PinyinSource::Selection);
             return;
         }
 
         // 3. If user was typing pinyin in foreground Chinese IME's preedit (not yet committed)
         if (hasLocalPreedit(ic) && hasAsciiAlpha(state->imePreeditAscii_)) {
-            std::string query = std::move(state->imePreeditAscii_);
+            std::string raw = std::move(state->imePreeditAscii_);
             state->imePreeditAscii_.clear();
-            state->appAscii_.clear();
-            if (startLocalInput(ic, state, query, PinyinSource::Preedit)) {
-                return;
-            }
-            if (auto *engine = instance_->inputMethodEngine(ic)) {
-                if (const auto *entry = instance_->inputMethodEntry(ic)) {
-                    fcitx::InputContextEvent resetEv(ic, fcitx::EventType::InputContextReset);
-                    engine->reset(*entry, resetEv);
-                }
-            }
-            submitSentence(ic, state, std::move(query), true);
+            state->clearAppAscii();
+            dispatchInput(ic, state, std::move(raw), PinyinSource::Preedit);
             return;
         }
 
-        // 4. Replace ASCII pinyin immediately before cursor (GUI SurroundingText or typed app buffer)
-        auto surroundingSuffix = precedingSurroundingAscii(ic);
-        std::string appSuffix = extractReplaceablePinyinSuffix(state->appAscii_);
-        if (!surroundingSuffix && surroundingEndsWithNonAscii(ic)) {
-            appSuffix.clear();
-            state->appAscii_.clear();
-        }
-
-        std::string suffix;
-        bool useSurroundingDelete = false;
+        // 4. Replace ASCII pinyin around cursor (GUI SurroundingText or cursor-tracked app buffer).
+        //    Skip if an active selection exists (e.g. non-ASCII selection) so selection never
+        //    conflicts.
         const bool hasSurroundingCap =
             ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText);
         const bool surroundingValid = hasSurroundingCap && ic->surroundingText().isValid();
+        const bool hasActiveSelection =
+            surroundingValid && ic->surroundingText().cursor() != ic->surroundingText().anchor();
 
-        if (surroundingSuffix && !appSuffix.empty() &&
-            appSuffix.size() > surroundingSuffix->size() &&
-            appSuffix.starts_with(*surroundingSuffix)) {
-            // Typed buffer is slightly ahead of async SurroundingText updates
-            suffix = std::move(appSuffix);
-            useSurroundingDelete =
-                surroundingValid &&
-                std::string_view(ic->frontend()) != "wayland_im";
-        } else if (surroundingSuffix) {
-            suffix = std::move(*surroundingSuffix);
-            useSurroundingDelete = true;
-        } else if (!appSuffix.empty()) {
-            suffix = std::move(appSuffix);
-            useSurroundingDelete =
-                surroundingValid &&
-                ic->surroundingText().cursor() >= fcitx::utf8::length(suffix);
-        }
-
-        if (!suffix.empty()) {
-            const std::size_t charCount = fcitx::utf8::length(suffix);
-            if (state->appAscii_.size() >= suffix.size() &&
-                state->appAscii_.ends_with(suffix)) {
-                state->appAscii_.erase(state->appAscii_.size() - suffix.size());
-            } else {
-                state->appAscii_.clear();
+        if (!hasActiveSelection) {
+            const auto markers = routingMarkers();
+            auto surroundingRange = surroundingAroundCursor(ic, markers);
+            const std::size_t appCursor = std::min(state->appAsciiCursor_, state->appAscii_.size());
+            auto appRange = yuntype::extractReplaceablePinyinAroundCursor(
+                std::string_view(state->appAscii_).substr(0, appCursor),
+                std::string_view(state->appAscii_).substr(appCursor), markers);
+            if (!surroundingRange && surroundingEndsWithNonAscii(ic)) {
+                appRange = {};
+                state->clearAppAscii();
             }
-            if (!useSurroundingDelete && *config_.historyEnabled && isTranslatable(ic) &&
-                state->shadowDraft_) {
-                if (history_.shadowEraseSuffixBeforeCursor(
-                        state->shadowDraft_, suffix, ++historyRevision_,
-                        fcitx::now(CLOCK_MONOTONIC), shadowTimeoutUsec())) {
-                    onHistoryMutated();
+
+            yuntype::ReplaceablePinyinRange range;
+            bool useSurroundingDelete = false;
+
+            const bool appAheadOfSurrounding =
+                surroundingRange && !appRange.empty() &&
+                appRange.afterBytes == surroundingRange->afterBytes &&
+                appRange.beforeBytes > surroundingRange->beforeBytes &&
+                std::string_view(appRange.text)
+                    .starts_with(std::string_view(surroundingRange->text)
+                                     .substr(0, surroundingRange->beforeBytes)) &&
+                std::string_view(appRange.text)
+                    .ends_with(std::string_view(surroundingRange->text)
+                                   .substr(surroundingRange->beforeBytes));
+
+            if (appAheadOfSurrounding) {
+                // Typed buffer is slightly ahead of async SurroundingText updates
+                range = std::move(appRange);
+                useSurroundingDelete =
+                    surroundingValid && std::string_view(ic->frontend()) != "wayland_im";
+            } else if (surroundingRange) {
+                range = std::move(*surroundingRange);
+                useSurroundingDelete = true;
+            } else if (!appRange.empty()) {
+                range = std::move(appRange);
+                const std::size_t totalChars =
+                    surroundingValid ? fcitx::utf8::length(ic->surroundingText().text()) : 0;
+                const std::size_t cursorChars =
+                    surroundingValid ? ic->surroundingText().cursor() : 0;
+                useSurroundingDelete = surroundingValid && cursorChars >= range.beforeBytes &&
+                                       (totalChars - cursorChars) >= range.afterBytes;
+            }
+
+            if (!range.empty()) {
+                const std::size_t beforeBytes = range.beforeBytes;
+                const std::size_t afterBytes = range.afterBytes;
+                if (appCursor >= beforeBytes && state->appAscii_.size() - appCursor >= afterBytes &&
+                    std::string_view(state->appAscii_)
+                            .substr(appCursor - beforeBytes, range.text.size()) == range.text) {
+                    state->appAscii_.erase(appCursor - beforeBytes, range.text.size());
+                    state->appAsciiCursor_ = appCursor - beforeBytes;
+                } else {
+                    state->clearAppAscii();
                 }
-            }
-            if (startLocalInput(ic, state, suffix, PinyinSource::BeforeCursor, useSurroundingDelete)) {
+                if (!useSurroundingDelete && *config_.historyEnabled && isTranslatable(ic) &&
+                    state->shadowDraft_) {
+                    const uint64_t now = fcitx::now(CLOCK_MONOTONIC);
+                    const uint64_t timeout = shadowTimeoutUsec();
+                    bool mutated = false;
+                    for (std::size_t i = 0; i < afterBytes; ++i) {
+                        if (history_.shadowDelete(state->shadowDraft_, ++historyRevision_, now,
+                                                  timeout)) {
+                            mutated = true;
+                        }
+                    }
+                    if (beforeBytes > 0 && history_.shadowEraseSuffixBeforeCursor(
+                                               state->shadowDraft_,
+                                               std::string_view(range.text).substr(0, beforeBytes),
+                                               ++historyRevision_, now, timeout)) {
+                        mutated = true;
+                    }
+                    if (mutated) {
+                        onHistoryMutated();
+                    }
+                }
+                // Extracted around-cursor text is pure ASCII (0x20..0x7E), so bytes == UTF-8 chars.
+                dispatchInput(ic, state, std::move(range.text), PinyinSource::BeforeCursor,
+                              useSurroundingDelete, beforeBytes, afterBytes);
                 return;
             }
-            erasePrecedingText(ic, charCount, useSurroundingDelete);
-            submitSentence(ic, state, std::move(suffix), true);
-            return;
         }
     }
 
@@ -1202,19 +1341,18 @@ bool YunTypeAddon::handleCandidateKey(fcitx::InputContext *ic, YunTypeState *sta
         if (cancelled.erasedFromApp && state->queue_.empty()) {
             updatePreedit(ic, state);
             internalCommit_ = true;
-            ic->commitString(cancelled.query);
+            ic->commitString(cancelled.restore);
             internalCommit_ = false;
-            state->appAscii_ += cancelled.query;
+            insertAppAscii(state, cancelled.restore);
             if (*config_.historyEnabled && isTranslatable(ic) && state->shadowDraft_) {
-                if (history_.shadowInsertAscii(state->shadowDraft_, cancelled.query,
-                                               ++historyRevision_,
-                                               fcitx::now(CLOCK_MONOTONIC),
+                if (history_.shadowInsertAscii(state->shadowDraft_, cancelled.restore,
+                                               ++historyRevision_, fcitx::now(CLOCK_MONOTONIC),
                                                shadowTimeoutUsec())) {
                     onHistoryMutated();
                 }
             }
         } else {
-            state->draft_ = std::move(cancelled.query);
+            state->draft_ = std::move(cancelled.restore);
             state->draftCursor_ = state->draft_.size();
             state->draftActive_ = true;
             updatePreedit(ic, state);
@@ -1229,7 +1367,7 @@ bool YunTypeAddon::handleCandidateKey(fcitx::InputContext *ic, YunTypeState *sta
         if (cancelled.loadingMore) {
             client_.cancelSentence(cancelled.query);
         }
-        state->draft_ = std::move(cancelled.query);
+        state->draft_ = std::move(cancelled.restore);
         state->draftCursor_ = state->draft_.size();
         state->draftActive_ = true;
         updatePreedit(ic, state);
@@ -1300,7 +1438,7 @@ bool YunTypeAddon::handleCandidateKey(fcitx::InputContext *ic, YunTypeState *sta
     if (sym == FcitxKey_Home) {
         if (common && !pc.candidates.empty()) {
             common->setPage(0);
-            common->setCursorIndex(0);
+            common->setGlobalCursorIndex(0);
             pc.globalCursor = 0;
             ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
         }
@@ -1311,7 +1449,7 @@ bool YunTypeAddon::handleCandidateKey(fcitx::InputContext *ic, YunTypeState *sta
         if (common && !pc.candidates.empty()) {
             const int last = static_cast<int>(pc.candidates.size()) - 1;
             common->setPage(last / pageSize);
-            common->setCursorIndex(last % pageSize);
+            common->setGlobalCursorIndex(last);
             pc.globalCursor = last;
             ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
         }
@@ -1383,19 +1521,18 @@ bool YunTypeAddon::handleActiveKey(fcitx::InputContext *ic, YunTypeState *state,
                     // Restore back into the terminal/app immediately
                     updatePreedit(ic, state);
                     internalCommit_ = true;
-                    ic->commitString(item.query);
+                    ic->commitString(item.restore);
                     internalCommit_ = false;
-                    state->appAscii_ += item.query;
+                    insertAppAscii(state, item.restore);
                     if (*config_.historyEnabled && isTranslatable(ic) && state->shadowDraft_) {
-                        if (history_.shadowInsertAscii(state->shadowDraft_, item.query,
-                                                       ++historyRevision_,
-                                                       fcitx::now(CLOCK_MONOTONIC),
-                                                       shadowTimeoutUsec())) {
+                        if (history_.shadowInsertAscii(
+                                state->shadowDraft_, item.restore, ++historyRevision_,
+                                fcitx::now(CLOCK_MONOTONIC), shadowTimeoutUsec())) {
                             onHistoryMutated();
                         }
                     }
                 } else {
-                    state->draft_ = std::move(item.query);
+                    state->draft_ = std::move(item.restore);
                     state->draftCursor_ = state->draft_.size();
                     state->draftActive_ = true;
                     updatePreedit(ic, state);
@@ -1418,13 +1555,11 @@ bool YunTypeAddon::handleActiveKey(fcitx::InputContext *ic, YunTypeState *state,
             state->draftActive_ = false;
             updatePreedit(ic, state);
         } else {
-            std::string query = std::move(state->draft_);
+            std::string raw = std::move(state->draft_);
             state->draft_.clear();
             state->draftCursor_ = 0;
             state->draftActive_ = false;
-            if (!startLocalInput(ic, state, query, PinyinSource::Draft)) {
-                submitSentence(ic, state, std::move(query), false);
-            }
+            dispatchInput(ic, state, std::move(raw), PinyinSource::Draft);
         }
         return true;
     case FcitxKey_BackSpace:
@@ -1491,8 +1626,8 @@ bool YunTypeAddon::handleActiveKey(fcitx::InputContext *ic, YunTypeState *state,
     }
 }
 
-void YunTypeAddon::submitSentence(fcitx::InputContext *ic, YunTypeState *state,
-                                  std::string query, bool erasedFromApp) {
+void YunTypeAddon::submitSentence(fcitx::InputContext *ic, YunTypeState *state, std::string query,
+                                  std::string restore, bool erasedFromApp) {
     const bool needsLlm = hasAsciiAlpha(query);
     std::string reference;
     if (needsLlm) {
@@ -1507,6 +1642,7 @@ void YunTypeAddon::submitSentence(fcitx::InputContext *ic, YunTypeState *state,
     state->queue_.push_back(SubmittedSentence{
         query,
         query,
+        std::move(restore),
         erasedFromApp,
         false,
         needsLlm ? std::nullopt : std::optional<std::string>(query),
@@ -1629,6 +1765,7 @@ void YunTypeAddon::commitPendingCandidate(fcitx::InputContext *ic, std::size_t i
     }
     PendingCandidates pc = std::move(*state->pendingCandidates_);
     state->pendingCandidates_.reset();
+    state->statusHint_.clear();
     if (pc.loadingMore) {
         client_.cancelSentence(pc.query);
     }
@@ -1766,6 +1903,7 @@ void YunTypeAddon::pollQueue() {
             state->pendingCandidates_ = PendingCandidates{
                 std::move(item.query),
                 std::move(item.fallback),
+                std::move(item.restore),
                 item.erasedFromApp,
                 std::move(candidates),
                 sentRev,
@@ -1799,6 +1937,9 @@ void YunTypeAddon::updatePreedit(fcitx::InputContext *ic, YunTypeState *state) {
     panel.reset();
 
     if (!state->hasActiveWork()) {
+        if (!state->statusHint_.empty()) {
+            panel.setAuxDown(fcitx::Text(state->statusHint_));
+        }
         ic->updatePreedit();
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
         return;
@@ -1833,6 +1974,17 @@ void YunTypeAddon::updatePreedit(fcitx::InputContext *ic, YunTypeState *state) {
     } else {
         preedit.append(shown, fcitx::TextFormatFlag::Underline);
         preedit.setCursor(static_cast<int>(cursor));
+        if (state->draftActive_ && !state->draft_.empty() && !state->pendingCandidates_) {
+            const auto parsed = yuntype::parseRoute(state->draft_, routingMarkers());
+            if (parsed.mode == yuntype::RouteMode::ForceLocal) {
+                panel.setAuxUp(fcitx::Text(parsed.query.empty()
+                                               ? "固定本地拼音：继续输入拼音，回车选词"
+                                               : "固定本地拼音 · 回车本地选词（失败将转云打）"));
+            } else if (parsed.mode == yuntype::RouteMode::ForceCloud) {
+                panel.setAuxUp(fcitx::Text(parsed.query.empty() ? "固定云打：继续输入拼音，回车转换"
+                                                                : "固定云打 · 回车直接云端转换"));
+            }
+        }
     }
 
     if (state->pendingCandidates_ && !state->pendingCandidates_->candidates.empty()) {
@@ -1850,13 +2002,16 @@ void YunTypeAddon::updatePreedit(fcitx::InputContext *ic, YunTypeState *state) {
         const int total = static_cast<int>(pc.candidates.size());
         const int clampedCursor = std::clamp(pc.globalCursor, 0, total - 1);
         list->setPage(clampedCursor / pageSize);
-        list->setCursorIndex(clampedCursor % pageSize);
+        // The page-relative setter is only available since Fcitx 5.1.9.
+        list->setGlobalCursorIndex(clampedCursor);
         panel.setCandidateList(std::move(list));
     }
 
     if (!state->queue_.empty() && state->queue_.front().error) {
         panel.setAuxDown(fcitx::Text("✗ " + *state->queue_.front().error +
                                      "（回车用原拼音，Esc 取回修改）"));
+    } else if (!state->statusHint_.empty()) {
+        panel.setAuxDown(fcitx::Text(state->statusHint_));
     }
 
     if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {

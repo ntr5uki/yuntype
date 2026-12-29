@@ -20,17 +20,32 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: yuntype-arch-x86_64
+          pattern: yuntype-*
           path: dist
 
       - name: Check the release files and create a draft
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.build.outputs.package_count }}
         run: |
           [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          package="fcitx5-yuntype-${GITHUB_REF_NAME#v}-1-x86_64.pkg.tar.zst"
-          sha256sum --check "$package.sha256"
-          gh release create "$GITHUB_REF_NAME" "$package" "$package.sha256" \
+          shopt -s nullglob
+          dirs=(yuntype-*/)
+          [[ ${#dirs[@]} == "$EXPECTED" && $EXPECTED -gt 0 ]]
+          version=${GITHUB_REF_NAME#v}
+          mkdir assets
+          for dir in "${dirs[@]}"; do
+            (
+              cd "$dir"
+              packages=(fcitx5-yuntype_"$version"-1.*.deb fcitx5-yuntype-"$version"-1.*.rpm fcitx5-yuntype-"$version"-1-*.pkg.tar.zst)
+              [[ ${#packages[@]} == 1 ]]
+              file=${packages[0]}
+              [[ $(sha256sum "$file") == "$(<"$file.sha256")" ]]
+              [[ ! -e "../assets/$file" ]]
+              mv "$file" "$file.sha256" ../assets/
+            )
+          done
+          gh release create "$GITHUB_REF_NAME" assets/* \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
             --title "YunType $GITHUB_REF_NAME"

@@ -1,0 +1,68 @@
+name: Bug 反馈
+description: 反馈云打（fcitx5-yuntype）的功能异常、崩溃或输入兼容性问题
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索是否已有同类 Issue，并注意**不要粘贴真实 API Key 或个人隐私正文**。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述发生了什么问题，以及预期应该怎样表现。
+      placeholder: 例如：在某应用中按下 Alt+Space 后未能替换光标前的拼音……
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 给出尽可能精简、稳定的复现步骤。
+      placeholder: |
+        1. 打开应用 ……
+        2. 输入 ……
+        3. 按下 Alt+Space（或 Alt+R）
+        4. 观察到 ……
+    validations:
+      required: true
+  - type: input
+    id: yuntype_version
+    attributes:
+      label: YunType 版本
+      description: 可在设置界面查看，或使用 `pacman -Q fcitx5-yuntype`、`dpkg -s fcitx5-yuntype`、`rpm -q fcitx5-yuntype`。
+      placeholder: 例如：0.3.0-1 / git commit hash
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 发行版、Fcitx 5 版本、桌面环境与显示协议（Wayland / X11）。
+      placeholder: 例如：Ubuntu 24.04, x86_64, fcitx5 5.1.7, GNOME (Wayland)
+    validations:
+      required: true
+  - type: input
+    id: target_app
+    attributes:
+      label: 触发问题的目标应用（如适用）
+      placeholder: 例如：Alacritty / Firefox / VS Code (Electron) / 全部应用
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与补充信息
+      description: 如可复现，可贴出脱敏后的 Fcitx 5 日志（`fcitx5 -v`）或相关配置项。
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认日志和描述中不包含真实 API Key 或其他敏感信息
+          required: true

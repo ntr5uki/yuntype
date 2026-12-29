@@ -7,51 +7,116 @@ on:
     branches: [master]
   workflow_dispatch:
   workflow_call:
+    outputs:
+      package_count:
+        value: ${{ jobs.package.outputs.count }}
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  arch:
-    name: Arch Linux
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     container: archlinux:base-devel
-    timeout-minutes: 20
+    timeout-minutes: 10
     defaults:
       run:
         shell: bash
     steps:
-      - name: Install build and test dependencies
+      - name: Install lint tools
         run: |
-          pacman -Syu --noconfirm --needed git cmake dbus curl fcitx5 fcitx5-chinese-addons \
-            python python-gobject gtk4 libadwaita
-          useradd --create-home builder
+          pacman -Syu --noconfirm --needed git python shellcheck ruff actionlint desktop-file-utils
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Build, test and load the pacman package
+      - name: Validate metadata, line endings, and scripts
         run: |
+          # The host runner owns the checkout; trust only this mount in this lint step.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE"
           version=$(<VERSION)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid VERSION: $version"; exit 1; }
+          [[ $(wc -l < VERSION) -le 1 ]] || { echo "VERSION must be a single line"; exit 1; }
+          [[ -s LICENSE ]] || { echo "LICENSE file is missing or empty"; exit 1; }
+          python3 -c '
+          import pathlib, subprocess, sys
+          bad = []
+          for p in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0"):
+              if not p:
+                  continue
+              path = pathlib.Path(p.decode())
+              data = path.read_bytes()
+              if b"\0" not in data and b"\r\n" in data:
+                  bad.append(str(path))
+          if bad:
+              print("CRLF line endings found:", *bad, sep="\n")
+              sys.exit(1)
+          '
+          shellcheck scripts/*.sh
+          python3 -m py_compile settings/fcitx5-yuntype-config scripts/pr-check.py test/test_settings_gui.py
+          ruff check --select E9,F63,F7,F82,E711,E712,E722 settings/fcitx5-yuntype-config scripts/pr-check.py test/test_settings_gui.py
+          python3 scripts/pr-check.py --self-test
+          desktop-file-validate settings/org.fcitx.Fcitx5.YunType.Config.desktop
+          actionlint
+
+  package:
+    name: ${{ matrix.target == 'arch' && 'Arch Linux' || format('{0} / {1}', matrix.target, matrix.arch) }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [debian12, debian13, ubuntu24.04, ubuntu26.04, fedora44, fedora45, leap16.0, tumbleweed]
+        arch: ${{ fromJSON(github.event_name == 'pull_request' && '["x86_64"]' || '["x86_64","aarch64"]') }}
+        include:
+          - {target: debian12, image: 'debian:12'}
+          - {target: debian13, image: 'debian:13'}
+          - {target: ubuntu24.04, image: 'ubuntu:24.04'}
+          - {target: ubuntu26.04, image: 'ubuntu:26.04'}
+          - {target: fedora44, image: 'fedora:44'}
+          - {target: fedora45, image: 'fedora:45'}
+          - {target: leap16.0, image: 'opensuse/leap:16.0'}
+          - {target: tumbleweed, image: 'opensuse/tumbleweed:latest'}
+          - {target: arch, arch: x86_64, image: 'archlinux:base-devel'}
+    outputs:
+      count: ${{ steps.build.outputs.count }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build, then install and verify in a clean container
+        id: build
+        env:
+          IMAGE: ${{ matrix.image }}
+          ARCH: ${{ matrix.arch }}
+          COUNT: ${{ strategy.job-total }}
+        run: |
+          [[ $(uname -m) == "$ARCH" ]]
           if [[ $GITHUB_REF_TYPE == tag ]]; then
-            [[ $GITHUB_REF_NAME == "v$version" ]] || { echo "Tag does not match VERSION"; exit 1; }
+            [[ $GITHUB_REF_NAME == "v$(<VERSION)" ]] || { echo "Tag does not match VERSION"; exit 1; }
             release=1
           else
-            # pacman will prefer the eventual -1 release over a CI build.
             release=0.$GITHUB_RUN_NUMBER
           fi
-          install -d -o builder dist
-          runuser -u builder -- env CI=true ./scripts/package-arch.sh "$version-$release" dist
-          runuser -u builder -- ./scripts/check-arch-package.sh "dist/fcitx5-yuntype-$version-$release-x86_64.pkg.tar.zst"
+          mkdir "$RUNNER_TEMP/packages"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/packages:/packages" \
+            "$IMAGE" bash /src/scripts/ci-linux.sh build "$release"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/packages:/packages:ro" \
+            "$IMAGE" bash /src/scripts/ci-linux.sh check "$release"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
 
       - name: Upload the package and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: yuntype-arch-x86_64
-          path: |
-            dist/*.pkg.tar.zst
-            dist/*.pkg.tar.zst.sha256
+          name: yuntype-${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

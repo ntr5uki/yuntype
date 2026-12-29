@@ -10,7 +10,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include(GNUInstallDirs)
 
 find_package(Threads REQUIRED)
-find_package(Fcitx5Core 5.0 REQUIRED)
+find_package(Fcitx5Core 5.0.21 REQUIRED)
 find_package(Fcitx5Module REQUIRED COMPONENTS Clipboard)
 find_package(Fcitx5Config 5.0 REQUIRED)
 find_package(Fcitx5Utils 5.0 REQUIRED)
@@ -23,6 +23,9 @@ endif()
 add_library(yuntype_core STATIC core/llm_client.cpp)
 target_include_directories(yuntype_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/core")
 target_link_libraries(yuntype_core PUBLIC Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(yuntype_core PRIVATE -Wall -Wextra)
+endif()
 
 # The module and integration tests use the same compiled addon.
 add_library(yuntype_addon OBJECT src/yuntype.cpp)
@@ -31,6 +34,9 @@ target_compile_definitions(yuntype_addon PRIVATE FCITX5_YUNTYPE_VERSION="${VERSI
 target_link_libraries(yuntype_addon PUBLIC
     yuntype_core Fcitx5::Core Fcitx5::Module::Clipboard Fcitx5::Config Fcitx5::Utils
 )
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(yuntype_addon PRIVATE -Wall -Wextra)
+endif()
 add_library(yuntype MODULE)
 target_link_libraries(yuntype PRIVATE yuntype_addon)
 
@@ -39,6 +45,9 @@ if(NOT DEFINED FCITX_INSTALL_PKGDATADIR)
 endif()
 string(REGEX MATCH "^[0-9]+\\.[0-9]+" _fcitx_minor "${Fcitx5Core_VERSION}")
 set(FCITX_CORE_DEP "${_fcitx_minor}.0")
+if(FCITX_CORE_DEP VERSION_LESS "5.0.21")
+    set(FCITX_CORE_DEP "5.0.21")
+endif()
 configure_file(conf/yuntype.conf.in "${CMAKE_CURRENT_BINARY_DIR}/yuntype.conf" @ONLY)
 configure_file(settings/fcitx5-yuntype-config "${CMAKE_CURRENT_BINARY_DIR}/fcitx5-yuntype-config" @ONLY)
 
@@ -47,6 +56,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/yuntype.conf" DESTINATION "${FCITX_IN
 install(PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/fcitx5-yuntype-config" DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(FILES data/sentence-prompt.txt DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5-yuntype")
 install(FILES settings/org.fcitx.Fcitx5.YunType.Config.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+install(FILES settings/org.fcitx.Fcitx5.YunType.Config.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
 
 option(BUILD_TESTING "Build unit and integration tests" OFF)
 if(BUILD_TESTING)
@@ -60,7 +70,13 @@ if(BUILD_TESTING)
     target_link_libraries(test_yuntype PRIVATE yuntype_addon)
     add_test(NAME test_yuntype COMMAND test_yuntype)
     add_test(NAME test_local_input_method COMMAND test_yuntype --local-ime)
-    set_tests_properties(test_local_input_method PROPERTIES SKIP_RETURN_CODE 77)
+    if(NOT DEFINED YUNTYPE_PACKAGE_RELEASE)
+        set_tests_properties(test_local_input_method PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME test_settings COMMAND "${Python3_EXECUTABLE}"
              "${CMAKE_CURRENT_BINARY_DIR}/fcitx5-yuntype-config" --self-test)
+endif()
+
+if(DEFINED YUNTYPE_PACKAGE_RELEASE)
+    include(packaging/Linux.cmake)
 endif()
