@@ -41,6 +41,8 @@ DEFAULTS = {
     "PersistMaxSeconds": "300",
     "ShortInputMethod": "@group",
     "LocalPinyinLength": "8",
+    "ForceLocalMarker": ",,",
+    "ForceCloudMarker": ";;",
     "ShortCandidateThreshold": "50",
     "CandidatePageSize": "5",
     "SentencePrompt": "",
@@ -674,6 +676,8 @@ def run_self_test():
         vals["PersistMaxSeconds"] = "600"
         vals["ShortInputMethod"] = "pinyin"
         vals["LocalPinyinLength"] = "12"
+        vals["ForceLocalMarker"] = ".."
+        vals["ForceCloudMarker"] = ""
         vals["ShortCandidateThreshold"] = "8"
         vals["CandidatePageSize"] = "7"
         vals["SentencePrompt"] = "第一行\n第二行 \"引号\""
@@ -687,6 +691,8 @@ def run_self_test():
         assert loaded["PersistMaxSeconds"] == "600"
         assert loaded["ShortInputMethod"] == "pinyin"
         assert loaded["LocalPinyinLength"] == "12"
+        assert loaded["ForceLocalMarker"] == ".."
+        assert loaded["ForceCloudMarker"] == ""
         assert loaded["ShortCandidateThreshold"] == "8"
         assert loaded["CandidatePageSize"] == "7"
         assert loaded["SentencePrompt"] == "第一行\n第二行 \"引号\""
@@ -863,7 +869,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 class SettingsWindow(Adw.ApplicationWindow):
     def __init__(self, app, initial_page=None):
-        super().__init__(application=app, title="云打（YunType）设置")
+        super().__init__(application=app, title="云打（YunType）设置", icon_name=APP_ID)
         self.values, self.extra = read_config()
         self.profiles, self.active_profile_id = read_model_profiles(self.values, read_api_key())
         self.editing_profile_id = self.active_profile_id
@@ -1012,6 +1018,12 @@ class SettingsWindow(Adw.ApplicationWindow):
         row.add_suffix(btn)
         return row
 
+    def make_marker_entry(self, key, title):
+        row = Adw.EntryRow(title=title)
+        row.set_text(self.values.get(key, DEFAULTS[key]))
+        row.connect("changed", lambda r: self.set_value(key, r.get_text().strip()))
+        return row
+
     def make_local_input_method_row(self):
         choices = [("@group", "当前组默认输入法"), ("", "云端转换")]
         subtitle = "本地输入法负责候选、翻页和选词，上屏后自动返回"
@@ -1152,6 +1164,14 @@ class SettingsWindow(Adw.ApplicationWindow):
             "LocalPinyinLength", "字母数上限", "只计算小写字母。交给本地输入法时去掉所有空格，Esc 还原原文。", 1, 50
         ))
         page.add(local_group)
+
+        marker_group = Adw.PreferencesGroup(
+            title="固定本地 / 云打标记",
+            description="在拼音开头、结尾或首尾成对加标记，可跳过自动长度判断。原地转换时，成对标记无需空格分隔，如 8,,nihao,, 只转换 nihao。多组时将光标放在目标组内。标记留空停用，固定本地失败时会提示并转云打。",
+        )
+        marker_group.add(self.make_marker_entry("ForceLocalMarker", "固定本地拼音标记（默认 ,,）"))
+        marker_group.add(self.make_marker_entry("ForceCloudMarker", "固定云打标记（默认 ;;）"))
+        page.add(marker_group)
 
         cand_group = Adw.PreferencesGroup(
             title="云端短输入候选",
@@ -1766,7 +1786,11 @@ class SettingsWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def fill_models(self, models, status):
-        self.model_list.remove_all()
+        if hasattr(self.model_list, "remove_all"):  # GTK >= 4.12
+            self.model_list.remove_all()
+        else:
+            while (row := self.model_list.get_row_at_index(0)) is not None:
+                self.model_list.remove(row)
         self.model_status.set_label(status or "")
         self.model_status.set_visible(bool(status))
         for m in models or []:

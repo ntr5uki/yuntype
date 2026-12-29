@@ -1,0 +1,15 @@
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.py text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.in text eol=lf
+*.desktop text eol=lf
+settings/fcitx5-yuntype-config text eol=lf
+VERSION text eol=lf
+LICENSE text eol=lf

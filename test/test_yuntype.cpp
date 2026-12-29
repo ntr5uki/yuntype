@@ -248,13 +248,37 @@ public:
 
     const char *frontend() const override { return "fake"; }
 
+    std::size_t currentCursorChar() const {
+        const auto totalChars = fcitx::utf8::length(terminalBuffer);
+        if (cursorChar_) {
+            return std::min(*cursorChar_, totalChars);
+        }
+        return totalChars;
+    }
+
+    void syncSurroundingAtCursor() {
+        if (!capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) {
+            return;
+        }
+        const auto cur = static_cast<unsigned>(currentCursorChar());
+        surroundingText().setText(terminalBuffer, cur, cur);
+        updateSurroundingText();
+    }
+
     void syncSurrounding() {
+        cursorChar_.reset();
         const auto chars = static_cast<unsigned>(fcitx::utf8::length(terminalBuffer));
         surroundingText().setText(terminalBuffer, chars, chars);
         updateSurroundingText();
     }
 
+    void setCursorChar(std::size_t pos) {
+        cursorChar_ = std::min(pos, fcitx::utf8::length(terminalBuffer));
+        syncSurroundingAtCursor();
+    }
+
     void setSelection(unsigned anchorChar, unsigned cursorChar) {
+        cursorChar_ = cursorChar;
         surroundingText().setText(terminalBuffer, cursorChar, anchorChar);
         updateSurroundingText();
     }
@@ -278,24 +302,30 @@ public:
                 return;
             }
         }
-        terminalBuffer += text;
-        if (capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) {
-            syncSurrounding();
+        const std::size_t curChar = currentCursorChar();
+        const std::size_t curByte =
+            curChar == 0 ? 0 : fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar);
+        terminalBuffer.insert(curByte, text);
+        if (cursorChar_) {
+            *cursorChar_ = curChar + fcitx::utf8::length(text);
         }
+        syncSurroundingAtCursor();
     }
 
     void deleteSurroundingTextImpl(int offset, unsigned int size) override {
         surroundingDeletes.emplace_back(offset, size);
         const auto totalChars = fcitx::utf8::length(terminalBuffer);
-        if (offset <= 0 && static_cast<std::size_t>(-offset) <= totalChars) {
-            const std::size_t startChar = totalChars - static_cast<std::size_t>(-offset);
+        const auto curChar = currentCursorChar();
+        if (offset <= 0 && static_cast<std::size_t>(-offset) <= curChar) {
+            const std::size_t startChar = curChar - static_cast<std::size_t>(-offset);
             const std::size_t endChar = std::min(totalChars, startChar + size);
             const std::size_t startByte =
                 startChar == 0 ? 0 : fcitx::utf8::ncharByteLength(terminalBuffer.begin(), startChar);
             const std::size_t endByte =
                 endChar == 0 ? 0 : fcitx::utf8::ncharByteLength(terminalBuffer.begin(), endChar);
             terminalBuffer.erase(startByte, endByte - startByte);
-            syncSurrounding();
+            cursorChar_ = startChar;
+            syncSurroundingAtCursor();
         }
         if (resetOnDeleteSurrounding) {
             reset();
@@ -307,8 +337,30 @@ public:
             return;
         }
         forwarded.push_back(key.rawKey());
-        if (key.rawKey().sym() == FcitxKey_BackSpace && !terminalBuffer.empty()) {
-            terminalBuffer.pop_back();
+        const auto totalChars = fcitx::utf8::length(terminalBuffer);
+        const auto curChar = currentCursorChar();
+        if (key.rawKey().sym() == FcitxKey_BackSpace && curChar > 0) {
+            const std::size_t startByte =
+                (curChar - 1) == 0
+                    ? 0
+                    : fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar - 1);
+            const std::size_t endByte =
+                fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar);
+            terminalBuffer.erase(startByte, endByte - startByte);
+            if (cursorChar_) {
+                *cursorChar_ = curChar - 1;
+            }
+        } else if ((key.rawKey().sym() == FcitxKey_Delete ||
+                    key.rawKey().sym() == FcitxKey_KP_Delete) &&
+                   curChar < totalChars) {
+            const std::size_t startByte =
+                curChar == 0 ? 0 : fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar);
+            const std::size_t endByte =
+                fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar + 1);
+            terminalBuffer.erase(startByte, endByte - startByte);
+            if (cursorChar_) {
+                *cursorChar_ = curChar;
+            }
         }
     }
 
@@ -334,14 +386,52 @@ public:
         return accepted;
     }
 
+    void sendTerminalKey(fcitx::KeySym sym, bool updateSurrounding = true) {
+        if (sendKey(fcitx::Key(sym))) {
+            return;
+        }
+        const auto totalChars = fcitx::utf8::length(terminalBuffer);
+        const auto curChar = currentCursorChar();
+        if (sym == FcitxKey_Left && curChar > 0) {
+            cursorChar_ = curChar - 1;
+        } else if (sym == FcitxKey_Right && curChar < totalChars) {
+            cursorChar_ = curChar + 1;
+        } else if (sym == FcitxKey_BackSpace && curChar > 0) {
+            const std::size_t startByte =
+                (curChar - 1) == 0
+                    ? 0
+                    : fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar - 1);
+            const std::size_t endByte =
+                fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar);
+            terminalBuffer.erase(startByte, endByte - startByte);
+            cursorChar_ = curChar - 1;
+        } else if ((sym == FcitxKey_Delete || sym == FcitxKey_KP_Delete) && curChar < totalChars) {
+            const std::size_t startByte =
+                curChar == 0 ? 0 : fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar);
+            const std::size_t endByte =
+                fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar + 1);
+            terminalBuffer.erase(startByte, endByte - startByte);
+            cursorChar_ = curChar;
+        }
+        if (updateSurrounding) {
+            syncSurroundingAtCursor();
+        }
+    }
+
     void typeAsciiToTerminal(const std::string &s, bool updateSurrounding = true) {
         for (char c : s) {
             fcitx::Key k(static_cast<fcitx::KeySym>(static_cast<unsigned char>(c)));
             if (!sendKey(k)) {
-                terminalBuffer.push_back(c);
-                if (updateSurrounding &&
-                    capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) {
-                    syncSurrounding();
+                const std::size_t curChar = currentCursorChar();
+                const std::size_t curByte =
+                    curChar == 0 ? 0
+                                 : fcitx::utf8::ncharByteLength(terminalBuffer.begin(), curChar);
+                terminalBuffer.insert(curByte, 1, c);
+                if (cursorChar_) {
+                    *cursorChar_ = curChar + 1;
+                }
+                if (updateSurrounding) {
+                    syncSurroundingAtCursor();
                 }
             }
         }
@@ -352,6 +442,7 @@ public:
     std::vector<std::pair<int, unsigned int>> surroundingDeletes;
     bool resetOnDeleteSurrounding = false;
     std::string terminalBuffer;
+    std::optional<std::size_t> cursorChar_;
     std::string preedit;
 };
 
@@ -755,6 +846,7 @@ REPLIES = {
     "ni mingtian you shijian ma": "你明天有时间吗？",
     "xiufu zhengju shuru": "修复整句输入",
     "women mingtian jian": "我们明天见。",
+    "今天 women mingtian jian": "今天我们明天见。",
     "wangxiaoming huilai": "王小明回来",
     "xiaoming": json.dumps(
         ["小明", "晓明", "校名", "肖明", "孝明"],
@@ -1156,6 +1248,7 @@ srv.serve_forever()
                 CHECK(common->totalPages() == 3);
                 CHECK(common->currentPage() == 1); // index 9 is 5th slot on page 1!
                 CHECK(common->cursorIndex() == 4);
+                CHECK(common->globalCursorIndex() == 9);
                 CHECK(common->candidate(4).text().toString() == "小鸣");
 
                 // '=' flips to page 2 (last page has 1 item: "晓鸣")
@@ -1186,10 +1279,12 @@ srv.serve_forever()
 
                 // End jumps to very last candidate (page 2, index 0: "晓鸣"), Home back to page 0 index 0
                 CHECK(ic->sendKey(fcitx::Key(FcitxKey_End)));
+                CHECK(common->globalCursorIndex() == 10);
                 CHECK(common->currentPage() == 2);
                 CHECK(common->cursorIndex() == 0);
                 CHECK(common->candidate(0).text().toString() == "晓鸣");
                 CHECK(ic->sendKey(fcitx::Key(FcitxKey_Home)));
+                CHECK(common->globalCursorIndex() == 0);
                 CHECK(common->currentPage() == 0);
                 CHECK(common->cursorIndex() == 0);
 
@@ -1350,6 +1445,117 @@ srv.serve_forever()
                 stage = 23;
             } else if (stage == 23 && ic->commits.size() >= 4) {
                 CHECK(ic->commits.back() == "两段");
+                // Stage 24: force-cloud prefix after English text preserves preceding words and
+                // strips marker.
+                ic->terminalBuffer.clear();
+                ic->typeAsciiToTerminal("hello ;;women mingtian jian");
+                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->terminalBuffer == "hello ");
+                CHECK(ic->preedit.find("women mingtian jian…") != std::string::npos);
+                stage = 24;
+            } else if (stage == 24 && ic->commits.size() >= 5) {
+                CHECK(ic->commits.back() == "我们明天见。");
+                CHECK(ic->terminalBuffer == "hello 我们明天见。");
+                CHECK(ic->inputPanel().auxDown().toString().empty());
+                // Stage 25: force-local marker without available local IME shows hint and falls
+                // back to cloud.
+                ic->terminalBuffer.clear();
+                ic->typeAsciiToTerminal(",,xiufu zhengju shuru");
+                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->terminalBuffer.empty());
+                CHECK(ic->inputPanel().auxDown().toString().find("已转云打") != std::string::npos);
+                stage = 25;
+            } else if (stage == 25 && ic->commits.size() >= 6) {
+                CHECK(ic->commits.back() == "修复整句输入");
+                CHECK(ic->inputPanel().auxDown().toString().find("已转云打") != std::string::npos);
+                ic->typeAsciiToTerminal("a");
+                CHECK(ic->inputPanel().auxDown().toString().empty());
+
+                // Stage 26: Terminal mid-sentence edit (fix typo with Left/BackSpace without moving
+                // to end).
+                ic->focusOut();
+                ic->terminalBuffer.clear();
+                ic->cursorChar_.reset();
+                ic->focusIn();
+                ic->typeAsciiToTerminal("women mingtiqn jian");
+                for (int i = 0; i < 6; ++i) {
+                    ic->sendTerminalKey(FcitxKey_Left);
+                }
+                ic->sendTerminalKey(FcitxKey_BackSpace);
+                ic->typeAsciiToTerminal("a");
+                CHECK(ic->terminalBuffer == "women mingtian jian");
+                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->terminalBuffer.empty());
+                stage = 26;
+            } else if (stage == 26 && ic->commits.size() >= 7) {
+                CHECK(ic->commits.back() == "我们明天见。");
+                CHECK(ic->terminalBuffer == "我们明天见。");
+
+                // Stage 27: Terminal prepend ";;" at start of typed pinyin without moving back to
+                // end.
+                ic->focusOut();
+                ic->terminalBuffer.clear();
+                ic->cursorChar_.reset();
+                ic->focusIn();
+                ic->typeAsciiToTerminal("women mingtian jian");
+                for (int i = 0; i < 19; ++i) {
+                    ic->sendTerminalKey(FcitxKey_Left);
+                }
+                ic->typeAsciiToTerminal(";;");
+                CHECK(ic->terminalBuffer == ";;women mingtian jian");
+                CHECK(ic->sendKey(fcitx::Key("Alt+U")));
+                CHECK(ic->terminalBuffer.empty());
+                stage = 27;
+            } else if (stage == 27 && ic->commits.size() >= 8) {
+                CHECK(ic->commits.back() == "我们明天见。");
+                CHECK(ic->terminalBuffer == "我们明天见。");
+
+                // Stage 28: GUI mid-sentence paired markers isolate pinyin from surrounding
+                // English.
+                ic->focusOut();
+                guiIc->focusIn();
+                guiIc->commits.clear();
+                guiIc->terminalBuffer = "prefix ;;women mingtian jian;; suffix";
+                guiIc->setCursorChar(15); // "prefix ;;women |mingtian jian;; suffix"
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->terminalBuffer == "prefix  suffix");
+                stage = 28;
+            } else if (stage == 28 && guiIc->commits.size() >= 1) {
+                CHECK(guiIc->commits.back() == "我们明天见。");
+                CHECK(guiIc->terminalBuffer == "prefix 我们明天见。 suffix");
+
+                // Stage 29: GUI mixed Chinese+English selection converts entire selection without
+                // conflict, and pure-Chinese selection does not steal surrounding text; "|hello
+                // world" opens Draft.
+                guiIc->terminalBuffer = "hello world";
+                guiIc->setCursorChar(0);
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->terminalBuffer == "hello world");
+                CHECK(guiIc->inputPanel().auxUp().toString().find("整句拼音") != std::string::npos);
+                CHECK(guiIc->sendKey(fcitx::Key(FcitxKey_Escape)));
+
+                guiIc->terminalBuffer = "今天 women mingtian jian 明天";
+                guiIc->setSelection(0,
+                                    2); // Pure Chinese "今天" — must not erase surrounding pinyin
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->terminalBuffer == "今天 women mingtian jian 明天");
+                CHECK(guiIc->sendKey(fcitx::Key(FcitxKey_Escape)));
+
+                guiIc->setSelection(0, 22); // Entire mixed "今天 women mingtian jian"
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                stage = 29;
+            } else if (stage == 29 && guiIc->commits.size() >= 2) {
+                CHECK(guiIc->commits.back() == "今天我们明天见。");
+                CHECK(guiIc->terminalBuffer == "今天我们明天见。 明天");
+
+                // A matching mock reply also verifies that only the inner query reached the model.
+                guiIc->terminalBuffer = "abc;;women mingtian jian;;xyz";
+                guiIc->setCursorChar(5);
+                CHECK(guiIc->sendKey(fcitx::Key("Alt+U")));
+                CHECK(guiIc->terminalBuffer == "abcxyz");
+                stage = 30;
+            } else if (stage == 30 && guiIc->commits.size() >= 3) {
+                CHECK(guiIc->terminalBuffer == "abc我们明天见。xyz");
                 guiIc.reset();
                 ic.reset();
                 addon.reset();
@@ -1474,6 +1680,148 @@ int testLocalInputMethod() {
                 CHECK(ic.preedit.find("wo xiang zai shi yici") != std::string::npos);
                 CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
                 CHECK(ic.terminalBuffer == "wo xiang zai shi yici");
+
+                // Force local via prefix ",," and suffix ",," bypasses localPinyinLength (8).
+                auto resetIc = [&]() {
+                    ic.focusOut();
+                    ic.terminalBuffer.clear();
+                    ic.syncSurrounding();
+                    ic.focusIn();
+                };
+                for (const std::string &marked :
+                     {std::string(",, wo xiang zai shi"), std::string("wo xiang zai shi ,,")}) {
+                    resetIc();
+                    ic.typeAsciiToTerminal(marked);
+                    CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                    CHECK(instance.inputMethod(&ic) == "pinyin");
+                    CHECK(ic.terminalBuffer.empty());
+                    auto list = ic.inputPanel().candidateList();
+                    CHECK(list && !list->empty());
+                    CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                    CHECK(ic.terminalBuffer == marked);
+                    CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                    CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                    CHECK(instance.inputMethod(&ic) == "pinyin");
+                    CHECK(ic.sendKey(fcitx::Key(FcitxKey_space)));
+                    CHECK(!ic.terminalBuffer.empty());
+                    CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                }
+
+                // A digit touching the opening marker stays in the app, even on cancellation.
+                resetIc();
+                ic.typeAsciiToTerminal("8,,nihao,,");
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                CHECK(instance.inputMethod(&ic) == "pinyin");
+                CHECK(ic.terminalBuffer == "8");
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == "8,,nihao,,");
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_space)));
+                CHECK(ic.terminalBuffer == "8你好");
+
+                // The cursor is inside the first pair; leave the next one entirely intact.
+                resetIc();
+                ic.typeAsciiToTerminal("8;;nihao;;9,,shijie,,");
+                for (std::size_t i = 0; i < std::string_view("hao;;9,,shijie,,").size(); ++i) {
+                    ic.sendTerminalKey(FcitxKey_Left); // "8;;ni|hao;;9,,shijie,,"
+                }
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(ic.terminalBuffer == "89,,shijie,,");
+                CHECK(ic.preedit == "nihao…");
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == "8;;nihao;;9,,shijie,,");
+
+                // Force cloud via prefix ";;" and suffix ";;" skips local IME even for short words,
+                // and prefix preserves preceding English text while Esc restores the raw marked
+                // text.
+                resetIc();
+                ic.typeAsciiToTerminal("hello ;;wo zai");
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(ic.terminalBuffer == "hello ");
+                CHECK(ic.preedit.find("wo zai…") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == "hello ;;wo zai");
+
+                resetIc();
+                ic.typeAsciiToTerminal("wo zai;;");
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(ic.preedit.find("wo zai…") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == "wo zai;;");
+
+                // Draft mode live auxUp indicator and routing for both prefix and suffix markers.
+                resetIc();
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                ic.typeAsciiToTerminal(",,");
+                CHECK(ic.inputPanel().auxUp().toString().find("固定本地拼音") != std::string::npos);
+                ic.typeAsciiToTerminal("wo xiang zai shi");
+                CHECK(ic.inputPanel().auxUp().toString().find("固定本地拼音") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Return)));
+                CHECK(instance.inputMethod(&ic) == "pinyin");
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.preedit == ",,wo xiang zai shi");
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                ic.typeAsciiToTerminal("wo zai;;");
+                CHECK(ic.inputPanel().auxUp().toString().find("固定云打") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Return)));
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(ic.preedit.find("wo zai…") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.preedit == "wo zai;;");
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+
+                // Force local with non-lowercase chars shows hint and falls back to cloud.
+                resetIc();
+                ic.typeAsciiToTerminal(",,Hello");
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(ic.inputPanel().auxDown().toString().find("已转云打") != std::string::npos);
+                CHECK(ic.preedit.find("Hello…") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == ",,Hello");
+
+                // Mid-sentence edit + prepend marker without moving cursor back to the end.
+                resetIc();
+                ic.typeAsciiToTerminal("wo zai");
+                for (int i = 0; i < 6; ++i) {
+                    ic.sendTerminalKey(FcitxKey_Left);
+                }
+                ic.typeAsciiToTerminal(";;"); // cursor at ";;|wo zai"
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                CHECK(ic.terminalBuffer.empty());
+                CHECK(ic.preedit.find("wo zai…") != std::string::npos);
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == ";;wo zai");
+
+                resetIc();
+                ic.typeAsciiToTerminal(",,wo xiang zai shi");
+                for (int i = 0; i < 8; ++i) {
+                    ic.sendTerminalKey(FcitxKey_Left); // cursor at ",,wo xiang| zai shi"
+                }
+                CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                CHECK(instance.inputMethod(&ic) == "pinyin");
+                CHECK(ic.terminalBuffer.empty());
+                CHECK(ic.sendKey(fcitx::Key(FcitxKey_Escape)));
+                CHECK(ic.terminalBuffer == ",,wo xiang zai shi");
+                CHECK(instance.inputMethod(&ic) == "keyboard-us");
+
+                if (gui) {
+                    resetIc();
+                    ic.terminalBuffer = "abc ,,wo zai,, xyz";
+                    ic.setCursorChar(8); // "abc ,,wo| zai,, xyz"
+                    CHECK(ic.sendKey(fcitx::Key("Alt+space")));
+                    CHECK(instance.inputMethod(&ic) == "pinyin");
+                    CHECK(ic.terminalBuffer == "abc  xyz");
+                    CHECK(ic.sendKey(fcitx::Key(FcitxKey_space)));
+                    CHECK(ic.terminalBuffer == "abc 我在 xyz");
+                    CHECK(instance.inputMethod(&ic) == "keyboard-us");
+                }
                 ic.focusOut();
             }
             FakeInputContext native(instance.inputContextManager(), false);
@@ -1511,11 +1859,44 @@ int testLocalInputMethod() {
             CHECK(custom.preedit == "ni");
             CHECK(custom.sendKey(fcitx::Key("Alt+r")));
             CHECK(custom.preedit == "ni");
+            // Explicit force-local still runs local IM without consuming the pending Alt+R
+            // reference.
+            custom.typeAsciiToTerminal(",,");
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_Return)));
+            CHECK(instance.inputMethod(&custom) == "shuangpin");
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_Escape)));
+            CHECK(custom.preedit == "ni,,");
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_BackSpace)));
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_BackSpace)));
+            CHECK(custom.preedit == "ni");
             CHECK(custom.sendKey(fcitx::Key(FcitxKey_Return)));
             CHECK(instance.inputMethod(&custom) == "keyboard-us");
             CHECK(custom.preedit.find("ni…") != std::string::npos);
             CHECK(custom.sendKey(fcitx::Key(FcitxKey_Escape)));
             CHECK(custom.preedit == "ni");
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_Escape)));
+
+            // Cloud-only short config + custom markers: plain short goes cloud, force-local uses
+            // @group.
+            fcitx::RawConfig customMarkers;
+            customMarkers["ShortInputMethod"] = "";
+            customMarkers["ForceLocalMarker"] = "..";
+            customMarkers["ForceCloudMarker"] = "::";
+            addon.setConfig(customMarkers);
+            custom.terminalBuffer.clear();
+            custom.typeAsciiToTerminal("wo");
+            CHECK(custom.sendKey(fcitx::Key("Alt+space")));
+            CHECK(instance.inputMethod(&custom) == "keyboard-us");
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_Escape)));
+            CHECK(custom.terminalBuffer == "wo");
+            custom.focusOut();
+            custom.terminalBuffer.clear();
+            custom.focusIn();
+            custom.typeAsciiToTerminal("..wo");
+            CHECK(custom.sendKey(fcitx::Key("Alt+space")));
+            CHECK(instance.inputMethod(&custom) == "pinyin");
+            CHECK(custom.sendKey(fcitx::Key(FcitxKey_Escape)));
+            CHECK(custom.terminalBuffer == "..wo");
             custom.focusOut();
             instance.exit();
             return true;

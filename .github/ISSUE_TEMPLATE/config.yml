@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 上报安全漏洞（私密通道）
+    url: https://github.com/ntr5uki/yuntype/security/advisories/new
+    about: 如发现 API Key 泄露、权限绕过等安全问题，请通过私密安全公告上报，勿公开提交 Issue。

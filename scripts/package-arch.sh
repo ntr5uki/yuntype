@@ -95,8 +95,11 @@ package() {
     install -Dm644 data/sentence-prompt.txt "$pkgdir/usr/share/fcitx5-yuntype/sentence-prompt.txt"
     install -Dm644 settings/org.fcitx.Fcitx5.YunType.Config.desktop \
       "$pkgdir/usr/share/applications/org.fcitx.Fcitx5.YunType.Config.desktop"
+    install -Dm644 settings/org.fcitx.Fcitx5.YunType.Config.svg \
+      "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.fcitx.Fcitx5.YunType.Config.svg"
   fi
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
 PKGBUILD
 } > "$work/PKGBUILD"
